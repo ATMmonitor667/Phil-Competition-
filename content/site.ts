@@ -26,7 +26,8 @@ export const site = {
 
   contact: {
     intro: "For inquiries about writing, essay editing, or tutoring.",
-    privacy: "Email goes directly to Joel. This site does not collect, store or track anything you send.",
+    privacy:
+      "Email goes directly to Joel. Inquiries sent through the forms on this site are stored privately in Joel’s Google account and are never shared. The site does not track you.",
   },
 };
 

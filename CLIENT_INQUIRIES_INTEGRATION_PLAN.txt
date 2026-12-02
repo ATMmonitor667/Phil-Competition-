@@ -1,0 +1,1051 @@
+===============================================================================
+ CLIENT INQUIRIES INTEGRATION - SYSTEM DESIGN & IMPLEMENTATION PLAN
+ joelibabao.com  ->  Google Sheets "Client Inquiries" + private Google Drive
+                     + email notifications
+-------------------------------------------------------------------------------
+ Prepared:  2026-12-01
+ Status:    IMPLEMENTED (see google/README.md). Staging test on real Google pending.
+ Principle: Minimal moving parts. Zero visual change to the website.
+===============================================================================
+
+
+CONTENTS
+  0.  Summary
+  1.  What exists today (findings from this codebase)
+  2.  Goals and non-goals
+  3.  Architecture decision
+  4.  End-to-end flow
+  5.  Request / response contract (website -> backend)
+  6.  Backend design (Google Apps Script web app)
+  7.  Spreadsheet design ("Client Inquiries")
+  8.  Google Drive design (PDF storage)
+  9.  Email notification design
+  10. Security and privacy model
+  11. Website changes (no UI change)
+  12. Migration from the current "Website inquiries" sheet
+  13. Environments, deployment and rollback
+  14. Test plan (every service page, before deployment)
+  15. Operations and maintenance
+  16. Known limits
+  17. Alternatives considered (and why they were rejected)
+  18. Implementation checklist
+  19. Open questions for Joel
+
+
+===============================================================================
+0. SUMMARY
+===============================================================================
+
+The site already has the right skeleton: one shared inquiry form component,
+used on all three service pages, posting to a Google Apps Script web app that
+runs as Joel. The plan is to UPGRADE that backend rather than replace it, and
+make three small, invisible changes to the form component.
+
+  - Backend:  rewrite google/inquiry-form.gs into a hardened pipeline that
+              writes ONE master sheet ("Client Inquiries", 11 columns),
+              creates ONE private Drive subfolder per inquiry, assigns an
+              Inquiry ID, blocks duplicates, rate-limits abuse, and emails
+              Joel with links.
+  - Sheet:    frozen header, wrapped text, clickable email + folder links,
+              status dropdown (6 options), date pickers, conditional
+              formatting for overdue follow-ups, a filter on every column,
+              and saved filter views per service.
+  - Website:  InquiryForm.tsx sends an idempotency key and a fill-time
+              value, and handles timeouts/duplicates. No markup, CSS,
+              copy or layout changes. No new npm packages. No new servers.
+  - Secrets:  none stored anywhere outside Google. No API keys, no
+              service-account JSON, nothing in Vercel or the repo.
+
+
+===============================================================================
+1. WHAT EXISTS TODAY (FINDINGS FROM THIS CODEBASE)
+===============================================================================
+
+Stack
+  - Next.js 16 (App Router), React 19, TypeScript, "motion" for animation.
+  - Deployed on Vercel (per google/README.md).
+  - NOTE (AGENTS.md): this Next.js version has breaking changes; read
+    node_modules/next/dist/docs/ before writing Next.js code. This plan
+    deliberately adds NO route handlers/middleware, so it barely touches
+    Next.js APIs at all.
+
+Where the inquiry forms are
+  - components/site/InquiryForm.tsx  - the ONLY form component on the site.
+  - components/site/ServicePage.tsx  - renders <InquiryForm service={slug}>.
+  - It is used on exactly three pages:
+        /college-essay-editing   (app/college-essay-editing/page.tsx)
+        /ethics-bowl-tutoring    (app/ethics-bowl-tutoring/page.tsx)
+        /math-tutoring           (app/math-tutoring/page.tsx)
+  - /contact, /about, Header and Footer only have mailto: links (no form).
+  => "All existing client inquiry forms" = 3 instances of 1 component.
+     Upgrading the component + backend covers every page at once.
+
+Form fields today
+  - Name                              (required, max 200)
+  - Email                             (required, max 320)
+  - What would you like help with?    (required, max 5000)
+  - Upload PDFs                       (optional, multiple)
+        client checks: PDF type/extension, max 5 files, max 10 MB total
+  - Hidden honeypot field "website" (anti-bot)
+  - The form is hidden behind a CTA button until opened.
+
+How a submission travels today
+  - Browser converts PDFs to base64 and POSTs JSON with
+    Content-Type text/plain (keeps it a CORS "simple request", which Apps
+    Script accepts) to NEXT_PUBLIC_INQUIRY_ENDPOINT.
+  - If that env var is empty, the button falls back to a mailto: link.
+  - The service is ALREADY decided by the page (slug prop), not by the
+    visitor. Good - we keep this.
+
+Existing backend (google/inquiry-form.gs)
+  - Spreadsheet "Website inquiries" with one TAB PER SERVICE,
+    columns: Submitted, Name, Email, Message, PDFs.
+  - Flat Drive folder "Website inquiry uploads" (all files mixed together).
+  - Good things already present (keep them): honeypot, server-side length
+    limits, email regex, PDF magic-byte check (%PDF), formula-injection
+    guard, LockService, Execute-as-owner, private files.
+
+Gaps vs. the new requirements
+  1. Wrong shape: needs ONE master sheet titled "Client Inquiries" with 11
+     specific columns, not three tabs with five.
+  2. No Inquiry ID.
+  3. No CRM columns (status, last contacted, next follow-up, notes), no
+     dropdown, no conditional formatting, no per-service filters.
+  4. PDFs are not grouped per inquiry; the sheet holds one link per file
+     instead of one folder link.
+  5. No duplicate protection: a double-submit, or a retry after a slow
+     network/timeout, creates a second row and second copies of the files.
+  6. No rollback: if the sheet write fails after files were saved, the
+     files are orphaned.
+  7. If the email step fails, the visitor sees an error even though the
+     row WAS saved -> they resubmit -> duplicate.
+  8. No rate limiting beyond the honeypot.
+  9. Notification address is hard-coded in source.
+ 10. Privacy copy: content/site.ts -> contact.privacy says
+     "This site does not collect, store or track anything you send."
+     Once inquiries are stored in Sheets/Drive this sentence is no longer
+     accurate. Recommend a one-sentence TEXT update (see 10.9). This is a
+     wording change only, not a design change.
+
+
+===============================================================================
+2. GOALS AND NON-GOALS
+===============================================================================
+
+Goals
+  G1  Every inquiry from every service page lands as one row in the
+      "Client Inquiries" master sheet with the 11 required columns.
+  G2  Service is derived from the page the inquiry came from.
+  G3  PDFs go to a private Drive folder, one subfolder per inquiry, with a
+      clickable folder link in the row. Limits stay: 5 PDFs, 10 MB total.
+  G4  Sheet usability: per-service filters, frozen header, wrapping,
+      clickable emails/links, status dropdown, overdue highlighting.
+  G5  Email notification to Joel per inquiry with name, email, service,
+      message and attachment links.
+  G6  Server-side only integration; credentials never leave Google;
+      duplicates prevented; files validated; no client can see another
+      client's data.
+  G7  Website looks and behaves exactly as it does now.
+  G8  Tested on every service page before production.
+
+Non-goals (deliberately out of scope to stay minimal)
+  - No client portal, accounts, or status pages for visitors.
+  - No CRM product, database, queue, or new hosting.
+  - No new visible UI (no captcha widget, no confirmation numbers shown,
+    no new fields).
+  - No auto-reply email to clients (can be added later if wanted).
+
+
+===============================================================================
+3. ARCHITECTURE DECISION
+===============================================================================
+
+DECISION: Keep a Google Apps Script web app as the server-side integration
+layer. Upgrade it. Do not add a Next.js API route, a service account, or any
+third-party service.
+
+Why this is the minimal AND the secure option
+
+  a) It IS server-side. The script runs on Google's servers, as Joel
+     ("Execute as: Me"). The browser never calls the Sheets or Drive APIs
+     and never holds a token.
+
+  b) There are no credentials to leak. Authorization is Joel's one-time
+     consent, held by Google. No API key, OAuth client secret, refresh
+     token or service-account private key exists in the repo, in Vercel,
+     or in the browser bundle.
+
+  c) Files are owned by Joel, in Joel's Drive, on Joel's storage quota.
+     (A service-account design breaks here: Google service accounts have
+     no Drive storage quota and cannot own files in a normal My Drive;
+     they need a Shared Drive, which requires Google Workspace, or
+     domain-wide delegation.)
+
+  d) Upload size. Vercel Functions reject request bodies over 4.5 MB
+     (HTTP 413). Our worst case is 10 MB of PDFs, about 13.4 MB once
+     base64-encoded. Routing uploads through a Next.js API route would
+     therefore need an extra direct-to-storage upload flow. The Apps
+     Script endpoint receives the payload directly, as it does today.
+     (We still verify a full 10 MB submission explicitly in test T-03.)
+
+  e) Zero new dependencies, zero new infrastructure, zero cost. The site
+     stays a simple static/SSR Next.js site.
+
+Trade-offs we accept (details in section 16)
+  - Apps Script cold start adds ~1-3 s to a submission.
+  - Email quota: 100 recipients/day on a consumer Google account,
+    1,500/day on Google Workspace. One inquiry = one recipient.
+  - Apps Script cannot see the visitor's IP address, so rate limiting is
+    per email address and global, not per IP.
+  - The endpoint URL is public (it ships in the JS bundle as
+    NEXT_PUBLIC_...). That is normal for any form "action" URL and is NOT
+    a credential: the endpoint can only APPEND new inquiries; it can
+    never read, list, or return existing data.
+
+
+===============================================================================
+4. END-TO-END FLOW
+===============================================================================
+
+  Visitor on /math-tutoring (or either other service page)
+     |  opens form, fills it in (UI unchanged)
+     v
+  InquiryForm.tsx  (browser)
+     - client checks for UX only: required fields, <=5 PDFs, <=10 MB
+     - submissionId = random UUID, stable across retries of this form
+     - elapsedMs   = time since the form was opened
+     - PDFs -> base64
+     |  HTTPS POST, text/plain, JSON body
+     v
+  Apps Script web app  "Client Inquiries API"  (runs as Joel)
+     1.  Size guard + JSON parse
+     2.  Bot checks: honeypot, minimum fill time      -> silent "ok"
+     3.  Rate limits (per email, global)              -> friendly error
+     4.  Validate fields; service slug -> whitelist   -> friendly error
+     5.  Validate files: count, size, PDF signature   -> friendly error
+         (nothing has been written anywhere yet)
+     6.  ACQUIRE LOCK
+     7.  Duplicate check (submissionId, content fingerprint)
+             duplicate -> return original Inquiry ID, write nothing
+     8.  Allocate Inquiry ID (INQ-0042)
+     9.  Drive: create subfolder "INQ-0042 - Jane Doe - Math Tutoring",
+         save PDFs                    (only if PDFs were attached)
+    10.  Sheet: write the row (rich-text email + folder links)
+             on failure -> trash the subfolder, return error
+    11.  Remember dedupe keys
+    12.  RELEASE LOCK
+    13.  Send email to Joel           (failure here does NOT fail the
+                                       submission; it is flagged instead)
+    14.  Respond { ok: true, inquiryId: "INQ-0042" }
+     |
+     +--> Google Sheet  "Client Inquiries"                     (private)
+     +--> Google Drive  "Client Inquiries - Uploads/INQ-0042 ..." (private)
+     +--> Email to Joel (Reply-To = client)
+     v
+  Browser shows the existing "Thank you, your inquiry has been sent."
+
+
+===============================================================================
+5. REQUEST / RESPONSE CONTRACT
+===============================================================================
+
+Request
+  POST <NEXT_PUBLIC_INQUIRY_ENDPOINT>
+  Content-Type: text/plain;charset=utf-8      (keeps CORS "simple")
+
+  {
+    "v": 1,
+    "submissionId": "3f1c9b2e-....",     // UUID v4, idempotency key
+    "service": "math-tutoring",          // set by the page, never typed
+    "name": "Jane Doe",
+    "email": "jane@example.com",
+    "message": "My son needs help with AP Calc BC...",
+    "website": "",                       // honeypot, must be empty
+    "elapsedMs": 41234,                  // ms between open and submit
+    "files": [
+      { "name": "practice-test.pdf", "data": "<base64>" }
+    ]
+  }
+
+Responses (Apps Script always returns HTTP 200; outcome is in the body)
+  { "ok": true,  "inquiryId": "INQ-0042" }
+  { "ok": true,  "inquiryId": "INQ-0042", "duplicate": true }
+  { "ok": false, "error": "<short, visitor-safe message>" }
+
+Rules
+  - The response NEVER contains any data other than the caller's own new
+    Inquiry ID. No echo of other rows, no stack traces, no internal IDs.
+  - Backward compatible: a request without "v"/"submissionId" (the
+    current website) is still accepted, with fingerprint-only dedupe.
+    This lets the backend ship before the website change.
+
+Service mapping (server-side whitelist; the only accepted values)
+  slug (sent by page)       -> "Service requested" value
+  -----------------------------------------------------------
+  college-essay-editing     -> College Essay Editing
+  ethics-bowl-tutoring      -> Ethics Bowl Tutoring
+  math-tutoring             -> Math Tutoring
+  anything else             -> rejected ("Unknown service.")
+
+  The slug comes from ServicePage.tsx -> InquiryForm "service" prop, which
+  comes from the page route itself. Visitors never choose it. Even if
+  someone hand-crafts a request, they can only pick one of these three
+  values, which is harmless.
+
+
+===============================================================================
+6. BACKEND DESIGN (GOOGLE APPS SCRIPT WEB APP)
+===============================================================================
+
+6.1 Files in the repo
+  google/inquiry-form.gs   - rewritten; sections: CONFIG, setup(),
+                             doGet(), doPost(), validation, drive, sheet,
+                             notify, helpers, migrateLegacy().
+  google/appsscript.json   - NEW manifest: timezone, explicit OAuth scopes,
+                             Advanced Sheets service enabled, web app
+                             settings.
+  google/README.md         - updated setup + deploy instructions.
+
+6.2 Configuration
+  In code (not secret):
+    SPREADSHEET_NAME   = "Client Inquiries"
+    SHEET_NAME         = "Inquiries"
+    ROOT_FOLDER_NAME   = "Client Inquiries - Uploads"
+    TIMEZONE           = "America/New_York"
+    SERVICES           = { slug: "Display Name", ... }   (see section 5)
+    STATUSES           = ["New", "Contacted", "Consultation Scheduled",
+                          "Active Client", "Inactive Client", "Declined"]
+    CLOSED_STATUSES    = ["Inactive Client", "Declined"]
+    DEFAULT_FOLLOW_UP_DAYS = 2        (0 = leave "Next follow up" blank)
+    MAX_FILES = 5,  MAX_TOTAL_BYTES = 10 * 1024 * 1024 (10,485,760)
+    MAX_TEXT  = { name: 200, email: 320, message: 5000 }
+    MIN_FILL_MS = 3000
+    RATE_LIMITS = { perEmail: 3 per 10 min, global: 20 per 10 min }
+    DEDUPE_WINDOW_FINGERPRINT = 15 min,  DEDUPE_WINDOW_SUBMISSION = 6 h
+
+  In Script Properties (Project Settings -> Script properties):
+    NOTIFY_EMAIL         - where notifications go (default: site email)
+    INQ_SPREADSHEET_ID   - written by setup()
+    INQ_ROOT_FOLDER_ID   - written by setup()
+    INQ_NEXT_SEQ         - Inquiry ID counter, written by the script
+    (TURNSTILE_SECRET    - only if the optional captcha is ever enabled)
+  New property names are used on purpose so the old SPREADSHEET_ID /
+  FOLDER_ID of the legacy sheet are never overwritten.
+
+6.3 Entry points
+  setup()          Run manually once (and again after any CONFIG change).
+                   Idempotent. Creates/updates spreadsheet, headers,
+                   formats, validation, conditional formatting, filter
+                   views, root folder; asserts folder is private; sets
+                   spreadsheet timezone. Never touches data rows.
+  doGet()          Returns {"ok":true}. Nothing else. No data.
+  doPost(e)        The pipeline below.
+  migrateLegacy(dryRun)  One-time import of old data (section 12).
+
+6.4 doPost pipeline (exact order matters)
+
+  Step 1 - Size guard and parse
+    - Reject if e.postData.length > ~14.5 MB (10 MB base64 + text margin)
+      BEFORE JSON.parse, so giant bodies are cheap to refuse.
+    - JSON.parse inside try/catch -> "Something went wrong..." on failure.
+
+  Step 2 - Bot checks (respond {ok:true} but store nothing, so bots learn
+           nothing)
+    - honeypot "website" not empty
+    - elapsedMs present and < MIN_FILL_MS (3 s)
+
+  Step 3 - Rate limits (CacheService counters, 10-minute buckets)
+    - same email address: max 3 submissions / 10 min
+    - whole site:         max 20 submissions / 10 min
+    - over limit -> {ok:false, error:"Too many inquiries right now.
+      Please try again in a few minutes or email <address>."}
+
+  Step 4 - Field validation (server is the source of truth)
+    - trim; strip control characters except \n and \t in message
+    - name 1-200 chars, message 1-5000 chars, email <= 320 chars and
+      matches a strict pattern; lower-case the email for comparisons only
+    - service must be a key of SERVICES
+    - submissionId (if present) must look like a UUID
+
+  Step 5 - File validation (details in 8.2). Fail fast, before ANY write.
+
+  Step 6 - LockService.getScriptLock().waitLock(30000)
+    Everything that reads-then-writes shared state happens inside the
+    lock, so concurrent submissions are serialized and cannot collide on
+    IDs, rows, or dedupe checks. Volume is low, so serializing costs
+    nothing noticeable.
+
+  Step 7 - Duplicate check (see 6.6). If duplicate -> release lock,
+           return {ok:true, inquiryId:<original>, duplicate:true}.
+
+  Step 8 - Allocate Inquiry ID (see 6.5).
+
+  Step 9 - Drive write (only when files.length > 0). See section 8.
+
+  Step 10 - Sheet write (see 7.4). On exception: trash the subfolder
+            created in step 9, release lock, return error. Nothing is
+            left half-written.
+
+  Step 11 - Store dedupe keys in CacheService (submissionId -> ID,
+            fingerprint -> ID). Only after the row exists.
+
+  Step 12 - Release lock (in finally{}).
+
+  Step 13 - Send email (section 9). Wrapped in its own try/catch. If it
+            fails, put a cell note on that row's Inquiry ID cell
+            ("Notification email failed <time>: <reason>") and log it.
+            The visitor still gets success, because their inquiry IS
+            saved. This removes the "error -> resubmit -> duplicate" loop.
+
+  Step 14 - Return {ok:true, inquiryId}.
+
+6.5 Inquiry ID
+  Format: INQ-0001, INQ-0002, ... (zero-padded to 4, grows naturally to
+  INQ-10000+).
+  - Counter in Script Properties (INQ_NEXT_SEQ), read+incremented inside
+    the lock -> guaranteed unique.
+  - If the property is ever missing, setup()/doPost recover by scanning
+    column A for the highest existing number.
+  - IDs may have small gaps if a submission fails after allocation. That
+    is acceptable and normal; IDs are references, not counts.
+  - IDs are NOT secrets and grant no access to anything.
+
+6.6 Duplicate prevention (four layers)
+  L1 Browser: submit button is disabled while sending (exists today).
+  L2 Idempotency key: the browser creates submissionId once per filled
+     form and reuses it on every retry. Server: if cache has
+     "sub:<submissionId>", return the original Inquiry ID and write
+     nothing. This covers double-clicks, flaky networks, and the classic
+     "request succeeded but the response never arrived, so I clicked
+     again" case.
+  L3 Content fingerprint: SHA-256 of
+        service | lower(email) | normalized message | sorted file sizes
+     kept for 15 minutes. Catches the same inquiry sent from two tabs or
+     after a page refresh (which creates a new submissionId).
+  L4 The lock in 6.4 makes L2/L3 race-free.
+  A genuinely different message from the same person is NOT a duplicate
+  and creates a new row (verified by test T-15).
+  Why CacheService and not a hidden column: retries happen within
+  minutes, so a 6-hour cache is enough, and it keeps the sheet exactly the
+  11 columns requested.
+
+6.7 Error messages shown to visitors (all generic and safe)
+  "Please fill in your name and message."
+  "Please enter a valid email."
+  "Please attach at most 5 PDFs."
+  "Attachments must total 10 MB or less."
+  "Only PDF files can be uploaded."
+  "Too many inquiries right now. Please try again in a few minutes..."
+  "Something went wrong. Please email <address> instead."
+  Internal details go to the Apps Script execution log only.
+
+6.8 OAuth scopes (least privilege, declared in appsscript.json)
+  - https://www.googleapis.com/auth/spreadsheets      (write the sheet,
+                                                       Advanced Sheets
+                                                       for filter views)
+  - https://www.googleapis.com/auth/drive.file        (target: only files
+                                                       this script creates)
+      fallback: .../auth/drive if DriveApp folder operations require it;
+      verify in staging and use the narrowest scope that works.
+  - https://www.googleapis.com/auth/script.send_mail  (notifications)
+  - (.../auth/script.scriptapp only if the optional onEdit helper in 7.8
+     is enabled)
+
+6.9 Web app deployment settings
+  Execute as:      Me (Joel)
+  Who has access:  Anyone           (required: visitors are anonymous)
+
+
+===============================================================================
+7. SPREADSHEET DESIGN ("Client Inquiries")
+===============================================================================
+
+7.1 Structure
+  File:  "Client Inquiries"  (owned by Joel, private)
+  Tab:   "Inquiries"  - the single master sheet. New rows are appended at
+         the bottom (stable and safe while Joel is editing other rows);
+         views sort newest-first (7.6).
+  Timezone of the spreadsheet: America/New_York (set by setup()).
+
+7.2 Columns (exactly as specified)
+
+  Col  Header                          Written by  Type / format
+  ---  ------------------------------  ----------  -------------------------
+  A    Inquiry ID                      script      text  "INQ-0042"
+  B    Date and time submitted         script      datetime
+                                                   "mmm d, yyyy h:mm am/pm"
+  C    Name                            script      text
+  D    Email                           script      rich-text mailto: link
+  E    Service requested               script      text (from whitelist)
+  F    What would you like help with?  script      text, WRAP
+  G    Uploaded PDFs                   script      rich-text link to the
+                                                   inquiry's Drive folder,
+                                                   label "3 PDFs" / "1 PDF";
+                                                   blank when none
+  H    Client status                   script->Joel dropdown, default "New"
+  I    Last contacted                  Joel        date "mmm d, yyyy"
+  J    Next follow up                  script->Joel date; default = submitted
+                                                   + 2 days (configurable)
+  K    Notes                           Joel        text, WRAP
+
+  Why rich text instead of =HYPERLINK() formulas for D and G:
+  rich-text links are clickable, sort/filter as plain text, and cannot be
+  abused for formula injection, because no formula is ever built from
+  client input.
+
+7.3 Layout and readability
+  - Row 1 frozen, bold, light gray background.
+  - Text wrapping ON for F and K; "clip" for others so rows stay compact.
+  - Vertical alignment TOP for all data rows (wrapped rows read cleanly).
+  - Column widths: A 90, B 150, C 160, D 220, E 170, F 420, G 110,
+    H 190, I 120, J 120, K 320 (px).
+  - No banding, no extra colors beyond 7.5 - keeps it minimalist.
+
+7.4 How a row is written (inside the lock)
+  row = sheet.getLastRow() + 1
+  setValues on A:K with plain values (C and F passed through the
+  formula-injection guard: values starting with = + - @ or a tab/CR are
+  prefixed with an apostrophe so Sheets stores them as text)
+  setRichTextValue on D (text=email, link="mailto:"+email)
+  setRichTextValue on G (text="3 PDFs", link=folderUrl) if any PDFs
+  Formats, validation and conditional formatting are pre-applied to whole
+  columns by setup(), so every new row inherits them automatically.
+
+7.5 Data validation
+  H  Client status   - dropdown list:
+                         New | Contacted | Consultation Scheduled |
+                         Active Client | Inactive Client | Declined
+                       "Reject input" for anything else.
+  I  Last contacted  - must be a valid date (gives a date picker).
+  J  Next follow up  - must be a valid date (gives a date picker).
+
+7.6 Filters
+  a) A basic filter on A1:K so Joel can filter/sort ANY column ad hoc,
+     including "Service requested".
+  b) Saved FILTER VIEWS (Data -> Filter views), created by setup() via the
+     Advanced Sheets service, each sorted by column B newest first:
+        "Ethics Bowl Tutoring"    E = Ethics Bowl Tutoring
+        "Math Tutoring"           E = Math Tutoring
+        "College Essay Editing"   E = College Essay Editing
+        "Follow-ups due"          J <= today AND H not Inactive/Declined
+        "Open pipeline"           H in New / Contacted /
+                                       Consultation Scheduled
+     The service views are generated from CONFIG.SERVICES, so adding a
+     new service page + re-running setup() adds its view automatically.
+     Filter views do not change what anyone else sees, and do not move
+     rows.
+
+7.7 Conditional formatting (muted colors, evaluated top to bottom)
+  Let OPEN = AND($H2<>"Declined", $H2<>"Inactive Client")
+
+  1. Overdue follow-up, cell J:
+       =AND($J2<>"", $J2<TODAY(), OPEN)
+       light red fill #FCE8E6, bold dark red text #B3261E
+  2. Overdue follow-up, rest of row (A:G and I:K, not H):
+       same formula -> light red fill #FCE8E6
+  3. Follow-up due today (row, not H):
+       =AND($J2=TODAY(), OPEN) -> light amber fill #FEF7E0
+  4. Status colors, column H only:
+       New                     fill #E8F0FE  text #1A56DB
+       Contacted               fill #FEF7E0  text #8A5A00
+       Consultation Scheduled  fill #F3E8FD  text #6B21A8
+       Active Client           fill #E6F4EA  text #137333
+       Inactive Client         fill #F1F3F4  text #5F6368
+       Declined                fill #F1F3F4  text #5F6368
+  5. Closed rows (Inactive Client / Declined): whole row gray text
+     #9AA0A6, so active work stands out.
+  Overdue highlighting therefore disappears automatically when Joel moves
+  the follow-up date forward or closes the inquiry.
+
+7.8 Optional conveniences (OFF by default - enable only if wanted)
+  - Warning-only protection on row 1 and columns A:G (script-written data)
+    so accidental edits ask "Are you sure?". H:K stay freely editable.
+  - Installable onEdit trigger: when H changes to "Contacted" or
+    "Consultation Scheduled" and I is empty, fill I with today.
+  - Freeze column A as well as row 1.
+
+
+===============================================================================
+8. GOOGLE DRIVE DESIGN (PDF STORAGE)
+===============================================================================
+
+8.1 Folder layout
+  My Drive (Joel)
+  +-- Client Inquiries - Uploads/                       private root
+      +-- INQ-0041 - Sam Lee - College Essay Editing/
+      |     +-- personal-statement-draft.pdf
+      |     +-- common-app-prompt.pdf
+      +-- INQ-0042 - Jane Doe - Math Tutoring/
+            +-- practice-test.pdf
+
+  - A subfolder is created ONLY when the inquiry has at least one PDF
+    (no empty folders). Column G is blank otherwise.
+  - Folder name uses the sanitized name, truncated (max ~100 chars).
+  - Folder description: "Inquiry INQ-0042, submitted <timestamp>".
+
+8.2 File validation (server-side, before anything is written)
+  - files must be an array with 0-5 entries.
+  - each entry: name is a string, data is a string of valid base64
+    characters only.
+  - estimate decoded size from base64 length BEFORE decoding; reject early
+    if the total would exceed 10 MB.
+  - after decoding: each file > 0 bytes; total <= 10,485,760 bytes.
+  - PDF signature "%PDF-" must appear in the first 1024 bytes (PDF spec
+    allows a short preamble). Extension and browser MIME type are NOT
+    trusted.
+  - stored MIME type is forced to application/pdf.
+  - filename: strip directory parts and control chars, replace
+    \ / : * ? " < > | with "_", collapse whitespace, max 120 chars, force
+    ".pdf" suffix, de-duplicate within the inquiry ("file (2).pdf").
+  - the script never opens, parses, renders or executes file contents.
+  Client-side checks stay exactly as they are; they are for UX only.
+
+8.3 Privacy of files
+  - Root folder is created by setup() and is never shared.
+  - The script NEVER calls setSharing / addViewer / addEditor.
+    Subfolders and files inherit the root's private access.
+  - Tripwire: on each submission with files, the script checks that the
+    root folder's sharing access is still PRIVATE. If someone has changed
+    it (e.g. "Anyone with the link"), the script refuses to save files,
+    returns a generic error, and emails Joel a warning. setup() performs
+    the same check.
+  - Links in the sheet and email therefore work only when signed in as
+    Joel (or someone he has explicitly shared with).
+
+
+===============================================================================
+9. EMAIL NOTIFICATION DESIGN
+===============================================================================
+
+  To:        NOTIFY_EMAIL (Script Property; default ji7445@princeton.edu)
+  From:      Joel's own Google account (the script runs as him),
+             display name "joelibabao.com"
+  Reply-To:  the client's email -> hitting Reply answers the client
+  Subject:   New inquiry: Math Tutoring - Jane Doe (INQ-0042)
+             (CR/LF removed and length-capped to prevent header injection)
+
+  Body (plain text, plus a minimal HTML version with all client text
+  HTML-escaped):
+
+    New inquiry INQ-0042
+    Received: Dec 1, 2026 11:05 PM (America/New_York)
+
+    Name:     Jane Doe
+    Email:    jane@example.com
+    Service:  Math Tutoring
+
+    What would you like help with?
+    <full message>
+
+    Attachments (3 PDFs):
+      Folder: <Drive folder link>
+      - practice-test.pdf      <file link>
+      - syllabus.pdf           <file link>
+      - worksheet-4.pdf        <file link>
+    (or "Attachments: none")
+
+    Open this row in Client Inquiries: <spreadsheet link to the row>
+
+  Notes
+  - Files are LINKED, never attached, so client documents are not copied
+    into mailboxes and email size limits never matter.
+  - The row link uses the sheet URL + #gid=<sheetId>&range=A<row>.
+  - Before sending, MailApp.getRemainingDailyQuota() is checked; if 0,
+    the row gets a cell note instead of failing the submission.
+
+
+===============================================================================
+10. SECURITY AND PRIVACY MODEL
+===============================================================================
+
+10.1 Credentials
+  - No API keys, service-account keys, OAuth secrets or refresh tokens
+    exist outside Google. The script runs under Joel's consent.
+  - The only value shipped to browsers is the web app URL. It is an
+    append-only endpoint, not a credential.
+  - Anything sensitive that might be added later (e.g. a captcha secret)
+    goes in Script Properties, never in the repo or Vercel.
+  - .env.local remains git-ignored (already in .gitignore).
+
+10.2 Clients cannot access other clients' information
+  - The endpoint has NO read, list, search or export operation.
+    doGet returns only {"ok":true}.
+  - doPost responds with nothing but the caller's own new Inquiry ID.
+  - The spreadsheet and the uploads root folder are private to Joel; the
+    per-inquiry folders inherit that; the script never shares anything.
+  - Drive links (sheet + email) require Joel's Google login to open.
+  - Inquiry IDs and folder names are not secrets and unlock nothing.
+  - The success screen shows only static text; no client data is
+    reflected back to the page.
+  - There is no client login or portal, so there is no session to hijack
+    and no IDOR surface.
+
+10.3 Input handling
+  - Every field is re-validated server-side (length, charset, format).
+  - service slug must be in the whitelist.
+  - Spreadsheet formula injection blocked (apostrophe prefix on values
+    starting with = + - @ tab CR; links set as rich text, not formulas).
+  - Email HTML body escapes all client text; subject strips CR/LF.
+
+10.4 File safety
+  - Signature check, forced MIME, size and count caps, sanitized names,
+    never parsed or executed by the script, stored privately.
+  - Recommendation for Joel: open client PDFs in Drive's built-in viewer
+    rather than downloading them when a file looks unexpected.
+
+10.5 Abuse and spam
+  - Honeypot (existing) + minimum fill time (3 s): silently dropped.
+  - Rate limits: 3 per email / 10 min; 20 site-wide / 10 min.
+  - Payload size refused before parsing.
+  - Escalation path ONLY if real spam appears: Cloudflare Turnstile in
+    invisible/managed mode, verified server-side with the secret in
+    Script Properties. Not enabled now because it adds a third-party
+    script and can show a widget.
+
+10.6 Duplicate submissions - see 6.6.
+
+10.7 Least privilege - see 6.8 (explicit scopes in appsscript.json).
+
+10.8 Logging
+  - Logs contain Inquiry ID, step name and error type only. No messages,
+    email addresses, or file contents are logged.
+
+10.9 Privacy wording (TEXT ONLY - no design change)
+  content/site.ts -> contact.privacy currently reads:
+    "Email goes directly to Joel. This site does not collect, store or
+     track anything you send."
+  Suggested replacement:
+    "Email goes directly to Joel. Inquiries sent through the forms on this
+     site are stored privately in Joel's Google account and are never
+     shared. The site does not track you."
+  Also worth noting: many clients are parents of middle/high school
+  students, so inquiries may contain information about minors. Keeping
+  everything private and deleting closed inquiries after a set period
+  (see 15) is good practice.
+
+
+===============================================================================
+11. WEBSITE CHANGES (NO UI CHANGE)
+===============================================================================
+
+Only one component changes: components/site/InquiryForm.tsx.
+No changes to JSX structure, class names, CSS (app/globals.css), copy
+(except the privacy sentence in 10.9, if approved), animations, layout,
+or ServicePage.tsx. No new npm packages. No API routes. No middleware.
+
+11.1 Changes inside InquiryForm.tsx
+  1. Idempotency key
+       const submissionId = useRef(newId());
+       newId() = crypto.randomUUID() with a small fallback for old
+       browsers. Regenerated only after a SUCCESSFUL send ("Send another
+       inquiry"), so every retry of the same form reuses the same key.
+  2. Fill time
+       record openedAt when the form is opened; send
+       elapsedMs = Date.now() - openedAt.
+  3. Payload adds: v: 1, submissionId, elapsedMs.
+  4. Timeout
+       AbortController with a 90 s timeout. On timeout show the existing
+       error message; a retry is safe because of the idempotency key.
+  5. Defensive response handling
+       non-JSON or network error -> existing generic error text;
+       { ok: true } and { ok: true, duplicate: true } -> existing
+       "Thank you" screen (the visitor never sees "duplicate").
+  6. Keep all current client-side checks (5 PDFs, 10 MB, PDF type), the
+     honeypot, the mailto fallback when the endpoint is not configured,
+     focus management and aria attributes exactly as they are.
+
+11.2 Other small text-only updates
+  - .env.example: comment noting staging vs production URLs (13.2).
+  - google/README.md: new setup/deploy steps.
+
+
+===============================================================================
+12. MIGRATION FROM THE CURRENT "WEBSITE INQUIRIES" SHEET
+===============================================================================
+
+First confirm with Joel whether the current endpoint is live and whether
+"Website inquiries" contains real inquiries (question 1 in section 19).
+
+If it does:
+  1. setup() creates the NEW "Client Inquiries" spreadsheet and the NEW
+     "Client Inquiries - Uploads" root folder (new property names, so the
+     legacy IDs are untouched).
+  2. migrateLegacy(dryRun = true) reads all three legacy tabs, sorts all
+     rows by Submitted ascending, and LOGS what it would do:
+       - assign INQ-0001.. in chronological order
+       - map Submitted->B, Name->C, Email->D, tab name->E, Message->F
+       - Client status = "New" (Joel updates manually), I/J/K blank
+       - for rows with PDF links: create the inquiry subfolder and MOVE
+         (not copy) the files from the flat legacy folder into it, then
+         link the folder in G
+  3. migrateLegacy(false) performs it, then sets a Script Property
+     MIGRATED=true so it can never run twice.
+  4. Rename the old file to "Website inquiries (archived)". Keep it
+     read-only for reference; delete later at Joel's discretion.
+
+If it does not: skip migration; optionally trash the empty legacy sheet
+and folder after go-live.
+
+
+===============================================================================
+13. ENVIRONMENTS, DEPLOYMENT AND ROLLBACK
+===============================================================================
+
+13.1 Two isolated backends
+  STAGING  Apps Script project "Client Inquiries API - STAGING"
+           -> its own "Client Inquiries (TEST)" sheet and test folder
+           -> NOTIFY_EMAIL = Joel or the developer
+  PROD     The existing Apps Script project, upgraded in place
+           -> "Client Inquiries" sheet, real uploads folder
+
+13.2 Vercel environment variable NEXT_PUBLIC_INQUIRY_ENDPOINT
+  Production            -> PROD web app URL   (already set today, if live)
+  Preview + Development -> STAGING web app URL
+  So every Vercel preview deployment tests against staging data only.
+  Local dev: .env.local with the staging URL.
+
+13.3 Rollout order (each step is safe on its own)
+  1. Backend to STAGING: paste code + manifest, run setup(), approve
+     scopes, deploy as web app.
+  2. Website change on a branch -> Vercel PREVIEW deployment (points at
+     staging). Run the full test plan (section 14) on all three pages.
+  3. Backend to PROD: paste the new code into the existing project, run
+     setup() (re-approve scopes), run migration if needed, then
+     Deploy -> Manage deployments -> Edit -> Version: New version.
+     The URL stays the same, so production keeps working; the new backend
+     accepts the old website's payload (section 5).
+  4. Merge the website change -> production deploy.
+  5. Production smoke test: one real-path inquiry per service page,
+     marked "TEST - please ignore"; verify row, folder, email; then delete
+     those rows and folders.
+  6. Update google/README.md.
+
+13.4 Rollback
+  - Backend: Manage deployments -> Edit -> pick the previous version.
+    Instant, same URL.
+  - Website: Vercel "Instant Rollback" to the previous deployment.
+  - Data already written remains in the new sheet.
+
+
+===============================================================================
+14. TEST PLAN (EVERY SERVICE PAGE, BEFORE DEPLOYMENT)
+===============================================================================
+
+Run on the Vercel preview (staging backend) for EACH page:
+  P1 /college-essay-editing   P2 /ethics-bowl-tutoring   P3 /math-tutoring
+Browsers: desktop Chrome, Safari, Firefox; mobile Safari and Chrome
+(happy path T-01..T-03 on all; the rest on desktop Chrome is enough).
+Server-only cases are also run with curl against the staging URL.
+
+Functional
+  T-01 Text only -> row with correct Service for that page, new
+       sequential ID, status "New", follow-up = +2 days, G blank, no
+       folder created, email received with "Attachments: none".
+  T-02 One PDF -> subfolder created with the file; G shows "1 PDF" and
+       opens the folder; email lists folder + file link.
+  T-03 Five PDFs totalling ~9.9 MB -> success, all five saved; note the
+       total time.
+  T-04 Six PDFs -> client error; curl with 6 files -> server rejects.
+  T-05 > 10 MB total -> client error; curl -> server rejects.
+  T-06 A .txt renamed to .pdf -> passes the browser, server rejects
+       ("Only PDF files can be uploaded."), nothing written.
+  T-07 0-byte PDF -> rejected.
+  T-08 Name/message starting with "=HYPERLINK(...)", "+1 555", "@x" ->
+       stored as literal text, no formula executes.
+  T-09 5,000-character message with line breaks -> full text, wraps;
+       email shows full text.
+  T-10 Unicode name (Jose with accent, Chinese characters) and a
+       plus-address email (jane+test@...) -> correct everywhere.
+  T-11 Reply to the notification -> addressed to the client.
+
+Duplicates and reliability
+  T-12 Double-click "Send inquiry" -> exactly one row.
+  T-13 Throttle network / go offline right after sending, then retry ->
+       one row, visitor sees "Thank you".
+  T-14 Same content from two tabs within 15 min -> one row.
+  T-15 Same person, different message -> two rows (no false positive).
+  T-16 Five parallel curl submissions with different submissionIds ->
+       five rows, five unique sequential IDs, nothing overwritten.
+  T-17 Force a sheet-write failure in staging (e.g. temporarily rename
+       the tab) with a PDF attached -> visitor sees error, subfolder is
+       trashed, no orphan files.
+
+Security
+  T-18 Open the sheet, a folder link and a file link in an incognito
+       window and from a different Google account -> access denied.
+  T-19 curl GET endpoint -> only {"ok":true}. POST unknown service ->
+       rejected. No response ever contains other inquiries' data.
+  T-20 Honeypot filled -> {ok:true}, no row, no email.
+  T-21 elapsedMs < 3000 -> {ok:true}, no row, no email.
+  T-22 4th submission from the same email within 10 min -> friendly
+       rate-limit error.
+  T-23 Search the built site (.next output) for "private_key",
+       "client_secret", "refresh_token" and Script Property values ->
+       none present; only the endpoint URL appears.
+  T-24 Staging only: set the root uploads folder to "Anyone with the
+       link" -> submission with PDF refused, warning email sent. Reset.
+
+Spreadsheet
+  T-25 Typing an invalid status in H -> rejected by validation.
+  T-26 Set J to yesterday -> row light red, J bold red. Change H to
+       "Declined" -> highlight disappears, row turns gray.
+  T-27 Set J to today -> amber row.
+  T-28 Each service filter view shows only its service, newest first;
+       "Follow-ups due" and "Open pipeline" are correct.
+  T-29 Header stays frozen while scrolling; F and K wrap; D and G links
+       clickable.
+
+Notifications
+  T-30 Email arrives within ~1 minute; subject format correct; all links
+       open for Joel.
+  T-31 Staging: set NOTIFY_EMAIL to an invalid value -> visitor still
+       sees success; row exists; Inquiry ID cell has a failure note.
+
+No-UI-change regression
+  T-32 Screenshot each service page at 375 px and 1440 px wide in three
+       states (closed, open, sent) before and after the change ->
+       visually identical.
+  T-33 Keyboard: opening focuses Name; Close returns focus to the
+       button; errors announced (role="alert") - unchanged.
+  T-34 With NEXT_PUBLIC_INQUIRY_ENDPOINT unset locally, the mailto
+       fallback still works.
+  T-35 npm run typecheck and npm run build pass.
+
+Exit criteria: every test passes on all three pages against staging, the
+production smoke test (13.3 step 5) passes, and all test data is deleted.
+
+
+===============================================================================
+15. OPERATIONS AND MAINTENANCE
+===============================================================================
+
+  Where to look
+    - New work: the sheet (use "Open pipeline" and "Follow-ups due").
+    - Failures: script.google.com -> project -> Executions.
+    - Notification problems: the cell note on the Inquiry ID cell.
+
+  Daily workflow for Joel
+    New row arrives -> reply from the notification email -> set H to
+    "Contacted", I to today, J to the next follow-up date, add notes in K.
+
+  Changing statuses or services
+    Edit CONFIG (STATUSES / SERVICES), paste into the script, re-run
+    setup() -> dropdown, colors and filter views regenerate. For a new
+    service page, also add it to content/site.ts. Renaming a status does
+    not rewrite old rows; update those by hand or with a filter.
+
+  Backups
+    Google Sheets keeps version history automatically. Optionally make a
+    monthly File -> Make a copy.
+
+  Access
+    Share the sheet only with named people, never "Anyone with the link".
+    Sharing the sheet does NOT share the uploads folder; share that
+    separately and deliberately if an assistant needs it.
+
+  Retention (recommended policy)
+    Delete Declined / Inactive Client rows and their folders after
+    e.g. 12-24 months. Manual for now; can be automated later.
+
+  Ownership
+    Everything is owned by the account that runs setup(). If Joel changes
+    accounts, transfer ownership of the sheet, the folder and the script
+    project together, then redeploy.
+
+
+===============================================================================
+16. KNOWN LIMITS
+===============================================================================
+
+  - Email quota: 100 recipients/day (consumer Google account) or
+    1,500/day (Google Workspace). Inquiries keep saving if exceeded; only
+    the notification is skipped and flagged.
+  - Apps Script cold start: ~1-3 s extra per submission; the upload time
+    of up to ~13.4 MB (10 MB of PDFs as base64) depends on the visitor's
+    connection.
+  - No visitor IP in Apps Script -> rate limits are per email + global.
+  - Apps Script always returns HTTP 200; success/failure is in the JSON.
+  - Duplicate detection windows: 6 h (same form) and 15 min (same
+    content). Intentional - real repeat inquiries later are allowed.
+  - Inquiry IDs may skip a number after a failed submission.
+  - Quotas are set by Google and can change; check
+    MailApp.getRemainingDailyQuota() and the Apps Script quotas page if
+    volume grows.
+
+
+===============================================================================
+17. ALTERNATIVES CONSIDERED
+===============================================================================
+
+  A. Next.js Route Handler on Vercel + Google service account
+     Rejected: 4.5 MB request-body cap on Vercel Functions (needs an
+     extra direct-upload flow for 10 MB of PDFs); service accounts cannot
+     own files in a normal My Drive (needs Workspace Shared Drive or
+     domain-wide delegation); introduces a long-lived private key that
+     must be stored and rotated in Vercel; adds the googleapis dependency
+     and more code.
+
+  B. Next.js Route Handler as a thin proxy in front of Apps Script
+     Rejected: same 4.5 MB cap; hiding the Apps Script URL adds no real
+     security because the endpoint is append-only anyway.
+
+  C. Google Forms
+     Rejected: file uploads only work on Google's own page and require
+     the visitor to sign in with Google; would change the UI.
+
+  D. Third-party form services / Zapier / Make
+     Rejected: another company stores client data and files; monthly
+     cost; more accounts to secure; nothing gained.
+
+
+===============================================================================
+18. IMPLEMENTATION CHECKLIST
+===============================================================================
+
+  Backend (google/)
+  [ ] appsscript.json: timezone, oauthScopes, Advanced Sheets service,
+      webapp { executeAs: USER_DEPLOYING, access: ANYONE_ANONYMOUS }
+  [ ] CONFIG + Script Properties handling
+  [ ] setup(): spreadsheet, headers, widths, freeze, wrap, number formats,
+      validation, conditional formatting, basic filter, filter views,
+      root folder + privacy assertion, timezone; idempotent
+  [ ] doPost(): size guard, parse, bot checks, rate limits, validation,
+      file validation, lock, dedupe, ID, Drive, Sheet (with rollback),
+      dedupe keys, unlock, email (non-fatal), response
+  [ ] Helpers: sanitizeText, guardFormula, sanitizeFilename, isPdf,
+      fingerprint (SHA-256), escapeHtml, rowLink
+  [ ] migrateLegacy(dryRun)
+  [ ] README.md rewritten
+
+  Website
+  [ ] InquiryForm.tsx: submissionId, elapsedMs, v:1, 90 s timeout,
+      defensive response handling, duplicate = success
+  [ ] .env.example comment
+  [ ] (If approved) contact.privacy sentence in content/site.ts
+
+  Release
+  [ ] Staging project + Vercel Preview/Development env var
+  [ ] Full test plan on P1, P2, P3
+  [ ] Prod backend upgrade (same deployment, new version) + migration
+  [ ] Website production deploy + smoke tests + cleanup
+
+
+===============================================================================
+19. OPEN QUESTIONS FOR JOEL
+===============================================================================
+
+  1. Is NEXT_PUBLIC_INQUIRY_ENDPOINT already set in production, and does
+     the "Website inquiries" sheet contain real inquiries to migrate?
+  2. Which Google account should own everything - ji7445@princeton.edu or
+     a personal Gmail? This sets the email quota (100 vs 1,500/day) and
+     some university accounts restrict publicly accessible Apps Script
+     web apps; worth checking before setup.
+  3. Default "Next follow up" = submitted + 2 days, or leave blank?
+  4. Should notifications go to ji7445@princeton.edu or another address?
+  5. OK to update the privacy sentence on the Contact page (text only)?
+  6. Inquiry ID format "INQ-0001" OK?
+  7. Enable any of the optional conveniences in 7.8?
+
+===============================================================================
+ END
+===============================================================================

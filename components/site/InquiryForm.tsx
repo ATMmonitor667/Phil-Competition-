@@ -7,6 +7,7 @@ import { Arrow } from "@/components/ui/ArrowLink";
 const ENDPOINT = process.env.NEXT_PUBLIC_INQUIRY_ENDPOINT ?? "";
 const MAX_FILES = 5;
 const MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+const TIMEOUT_MS = 90_000;
 
 type Props = {
   service: string;
@@ -32,6 +33,17 @@ function toBase64(file: File) {
   });
 }
 
+/** Idempotency key: one per filled-in form, reused on every retry so the server saves it once. */
+function newSubmissionId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
 function formatSize(bytes: number) {
   return bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
@@ -45,6 +57,8 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
   const [focusOnOpen, setFocusOnOpen] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
   const [status, setStatus] = useState<Status>({ kind: "idle" });
+  const submissionId = useRef<string | null>(null);
+  const openedAt = useRef(0);
 
   useEffect(() => {
     if (open && focusOnOpen) {
@@ -87,8 +101,14 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
     }
 
     setStatus({ kind: "sending" });
+    submissionId.current ??= newSubmissionId();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
       const payload = {
+        v: 1,
+        submissionId: submissionId.current,
+        elapsedMs: openedAt.current ? Date.now() - openedAt.current : undefined,
         service,
         name,
         email: from,
@@ -101,9 +121,16 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
         method: "POST",
         headers: { "Content-Type": "text/plain;charset=utf-8" },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
-      const result = (await res.json()) as { ok: boolean; error?: string };
-      if (!result.ok) throw new Error(result.error || "Something went wrong.");
+      let result: { ok?: boolean; error?: string } | null = null;
+      try {
+        result = (await res.json()) as { ok?: boolean; error?: string };
+      } catch {
+        result = null;
+      }
+      if (!result || result.ok !== true) throw new Error(result?.error || "");
+      submissionId.current = null; // the next inquiry gets a new key
       formRef.current?.reset();
       setFiles([]);
       setStatus({ kind: "sent" });
@@ -111,10 +138,12 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
       setStatus({
         kind: "error",
         message:
-          err instanceof Error && err.message && err.message !== "Failed to fetch"
+          err instanceof Error && err.message && err.message !== "Failed to fetch" && err.name !== "AbortError"
             ? err.message
             : `Your inquiry couldn’t be sent. Please try again or email ${email}.`,
       });
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -123,7 +152,14 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
       <div className="inquiry inquiry--sent" role="status">
         <p className="inquiry__thanks">Thank you, your inquiry has been sent.</p>
         <p className="meta">Joel will reply by email, usually within a few days.</p>
-        <button type="button" className="inquiry__again" onClick={() => setStatus({ kind: "idle" })}>
+        <button
+          type="button"
+          className="inquiry__again"
+          onClick={() => {
+            openedAt.current = Date.now();
+            setStatus({ kind: "idle" });
+          }}
+        >
           Send another inquiry
         </button>
       </div>
@@ -142,6 +178,7 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
         aria-expanded="false"
         aria-controls={`${id}-form`}
         onClick={() => {
+          if (!openedAt.current) openedAt.current = Date.now();
           setOpen(true);
           setFocusOnOpen(true);
         }}
