@@ -1,6 +1,5 @@
 // Backend tests for google/inquiry-form.gs, run against an in-memory emulation
 // of Apps Script (see harness.mjs). Usage:  node google/test/run-tests.mjs
-// Test IDs match section 14 of CLIENT_INQUIRIES_INTEGRATION_PLAN.txt where they overlap.
 
 process.env.TZ = "America/New_York";
 const { createEnv, pdfBase64 } = await import("./harness.mjs");
@@ -55,110 +54,123 @@ const nothingWritten = (env) => {
   assert.equal(env.subfolders().length, 0, "no folders");
   assert.equal(env.state.mail.length, 0, "no mail");
 };
-const ymd = (d) => `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+const SAVE_FAILED = "We couldn\u2019t submit your inquiry. Your entries are still here. Please try again.";
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const values = (env) => env.rows().map((r) => r.map((c) => c.value));
 
 console.log("\nSetup and spreadsheet");
 
-test("setup creates the Client Inquiries sheet with all features", () => {
+test("setup creates Website Service Inquiries > Inquiries with the exact A-H headers", () => {
   const env = ready();
   const ss = env.ss();
-  assert.equal(ss.getName(), "Client Inquiries");
-  assert.equal(ss.tz, "America/New_York");
+  assert.equal(ss.getName(), "Website Service Inquiries");
+  assert.equal(ss.getSheets().length, 1);
   const sheet = env.sheet()._raw;
   assert.deepEqual(sheet.cells[0].map((c) => c.value), [
-    "Inquiry ID", "Date and time submitted", "Name", "Email", "Service requested",
-    "What would you like help with?", "Uploaded PDFs", "Client status", "Last contacted", "Next follow up", "Notes",
+    "Submitted At", "Inquiry ID", "Service", "Name", "Email", "Message", "PDF Count", "Status",
   ]);
-  assert.equal(ss.getSheets().length, 1, "one master sheet");
-  assert.equal(sheet.frozen, 1, "header frozen");
-  assert.equal(sheet.maxCols, 11);
-  assert.ok(sheet.filter && sheet.filter.numCols === 11 && sheet.filter.numRows === sheet.maxRows, "basic filter on every column");
-
-  const status = sheet.validations.find((v) => v.col === 8);
-  assert.deepEqual([...status.requireValueInList[0]], ["New", "Contacted", "Consultation Scheduled", "Active Client", "Inactive Client", "Declined"]);
-  assert.equal(status.setAllowInvalid, false, "invalid statuses rejected");
-  assert.ok(sheet.validations.find((v) => v.col === 9 && "requireDate" in v), "Last contacted is a date");
-  assert.ok(sheet.validations.find((v) => v.col === 10 && "requireDate" in v), "Next follow up is a date");
-
-  const formulas = sheet.cfRules.map((r) => r.whenFormulaSatisfied).filter(Boolean);
-  assert.ok(formulas.some((f) => f.includes("$J2<TODAY()")), "overdue follow-up highlight");
-  assert.ok(formulas.some((f) => f.includes("$J2=TODAY()")), "due-today highlight");
-  assert.equal(sheet.cfRules.filter((r) => r.whenTextEqualTo).length, 6, "status colours");
-
-  const views = sheet.filterViews.map((v) => v.title).sort();
-  assert.deepEqual(views, ["College Essay Editing", "Ethics Bowl Tutoring", "Follow-ups due", "Math Tutoring", "Open pipeline"]);
-  const math = sheet.filterViews.find((v) => v.title === "Math Tutoring");
-  assert.equal(math.filterSpecs[0].columnIndex, 4);
-  assert.equal(math.filterSpecs[0].filterCriteria.condition.values[0].userEnteredValue, "Math Tutoring");
-  assert.equal(math.sortSpecs[0].sortOrder, "DESCENDING");
-
-  assert.equal(env.rootFolder().name, "Client Inquiries - Uploads");
+  assert.equal(sheet.frozen, 1, "row 1 frozen");
+  assert.ok(sheet.filter && sheet.filter.numCols === 8 && sheet.filter.numRows === sheet.maxRows, "filter on");
+  assert.equal(env.rootFolder().name, "Website Service Inquiries - Uploads");
   assert.equal(env.rootFolder().access, "PRIVATE");
+  assert.equal(env.state.props.GOOGLE_SHEETS_SPREADSHEET_ID, ss.getId());
 });
 
-test("setup is idempotent (re-run keeps one set of filter views and data)", () => {
+test("setup is idempotent and never touches data rows", () => {
   const env = ready();
   send(env, {});
   env.sandbox.setup();
   env.sandbox.setup();
-  assert.equal(env.sheet()._raw.filterViews.length, 5);
   assert.equal(env.rows().length, 1);
   assert.equal(env.state.spreadsheets.size, 1);
-  assert.equal(env.state.props.INQ_NEXT_SEQ, "2");
+});
+
+test("A spreadsheet Joel supplies gets a dedicated Inquiries tab; his other tabs are untouched", () => {
+  const env = createEnv();
+  const his = env.makeSpreadsheet("Joel's tracker");
+  his.getSheets()[0].getRange(1, 1, 1, 2).setValues([["Student", "Notes"]]);
+  env.state.props.GOOGLE_SHEETS_SPREADSHEET_ID = his.getId();
+  env.sandbox.setup();
+  assert.equal(env.state.spreadsheets.size, 1, "no new spreadsheet created");
+  assert.deepEqual(his.getSheets().map((s) => s.getName()), ["Inquiries", "Sheet1"]);
+  assert.equal(his.getSheetByName("Sheet1")._raw.cells[0][0].value, "Student");
+  assert.equal(send(env, {}).ok, true);
+  assert.equal(env.rows().length, 1);
+});
+
+test("An existing Inquiries tab with different headers is never overwritten", () => {
+  const env = createEnv();
+  const his = env.makeSpreadsheet("Joel's tracker");
+  his.insertSheet("Inquiries", 0).getRange(1, 1, 1, 2).setValues([["Something", "Else"]]);
+  env.state.props.GOOGLE_SHEETS_SPREADSHEET_ID = his.getId();
+  assert.throws(() => env.sandbox.setup(), /already has different headers/);
+  assert.equal(his.getSheetByName("Inquiries")._raw.cells[0][0].value, "Something");
 });
 
 console.log("\nEvery service page");
 
 for (const [slug, title] of Object.entries(SERVICES)) {
-  test(`T-01 ${slug}: text-only inquiry -> row, service from page, no folder, email`, () => {
+  test(`${slug}: inquiry without PDFs -> one row A-H, service from the page, status New`, () => {
     const env = ready();
-    const res = send(env, { service: slug });
-    assert.deepEqual(res, { ok: true, inquiryId: "INQ-0001" });
-    const [r] = env.rows();
-    assert.equal(r[0].value, "INQ-0001");
-    assert.ok(r[1].value instanceof Date);
-    assert.equal(r[2].value, "Jane Doe");
-    assert.deepEqual(r[3].rich, { text: "jane@example.com", link: "mailto:jane@example.com" }, "clickable email");
-    assert.equal(r[4].value, title, "service derived from the page slug");
-    assert.equal(r[5].value, "My son needs help with AP Calc BC.");
-    assert.equal(r[6].value, "", "no PDFs -> blank");
-    assert.equal(r[7].value, "New");
-    assert.equal(r[8].value, "");
-    const due = new Date(); due.setDate(due.getDate() + 2);
-    assert.equal(ymd(r[9].value), ymd(due), "follow up = +2 days");
-    assert.equal(r[10].value, "");
+    const id = randomUUID();
+    const res = send(env, { service: slug, submissionId: id, message: "Line one\nLine two\n\nLine four" });
+    assert.deepEqual(res, { ok: true, inquiryId: id });
+    const rows = values(env);
+    assert.equal(rows.length, 1);
+    const [submittedAt, inquiryId, service, name, email, message, pdfCount, status] = rows[0];
+    assert.match(submittedAt, ISO_UTC, "server timestamp, ISO 8601 UTC");
+    assert.ok(Math.abs(Date.parse(submittedAt) - Date.now()) < 5000);
+    assert.equal(inquiryId, id, "Inquiry ID is the submission's stable ID");
+    assert.equal(service, title);
+    assert.equal(name, "Jane Doe");
+    assert.equal(email, "jane@example.com");
+    assert.equal(message, "Line one\nLine two\n\nLine four", "full message, line breaks kept");
+    assert.equal(pdfCount, 0);
+    assert.equal(status, "New");
     assert.equal(env.subfolders().length, 0);
 
     const [m] = env.state.mail;
     assert.equal(m.to, "ji7445@princeton.edu");
-    assert.equal(m.replyTo, "jane@example.com", "T-11 reply goes to client");
-    assert.equal(m.subject, `New inquiry: ${title} - Jane Doe (INQ-0001)`);
-    for (const s of ["Jane Doe", "jane@example.com", title, "AP Calc BC", "Attachments: none"]) assert.ok(m.body.includes(s), s);
+    assert.equal(m.replyTo, "jane@example.com", "reply goes to the visitor");
+    assert.equal(m.subject, `New inquiry: ${title} - Jane Doe (${id.slice(0, 8)})`);
+    for (const s of ["Jane Doe", "jane@example.com", title, "Line two", "Attachments: none"]) assert.ok(m.body.includes(s), s);
   });
 
-  test(`T-02 ${slug}: one PDF -> private subfolder + folder link + email links`, () => {
+  test(`${slug}: inquiry with a PDF -> PDF Count 1, PDF stored privately and linked in the email`, () => {
     const env = ready();
     const res = send(env, { service: slug, files: [{ name: "practice-test.pdf", data: pdfBase64(5000) }] });
     assert.equal(res.ok, true);
     const [folder] = env.subfolders();
-    assert.equal(folder.name, `INQ-0001 - Jane Doe - ${title}`);
+    assert.ok(folder.name.includes(`Jane Doe - ${title}`));
     const [file] = env.filesIn(folder);
     assert.equal(file.name, "practice-test.pdf");
     assert.equal(file.mime, "application/pdf");
     assert.equal(file.size, 5000);
-    const [r] = env.rows();
-    assert.deepEqual(r[6].rich, { text: "1 PDF", link: folder.getUrl() }, "clickable folder link");
+    assert.equal(values(env)[0][6], 1, "PDF Count");
+    assert.ok(!values(env)[0].some((v) => String(v).includes("drive.google")), "the sheet holds the count only, no links");
     const m = env.state.mail[0];
     assert.ok(m.body.includes(folder.getUrl()) && m.body.includes(file.getUrl()));
     assert.ok(m.htmlBody.includes(folder.getUrl()) && m.htmlBody.includes(file.getUrl()));
   });
 }
 
-test("Inquiries from all three pages land in ONE sheet with sequential IDs", () => {
+test("Rows are written with spreadsheets.values.append exactly as specified", () => {
+  const env = ready();
+  send(env, {});
+  const [call] = env.state.appends;
+  assert.equal(call.range, "Inquiries!A1:H");
+  assert.deepEqual(call.opts, { valueInputOption: "RAW", insertDataOption: "INSERT_ROWS" });
+  assert.equal(call.body.majorDimension, "ROWS");
+  assert.equal(call.body.values.length, 1, "one row");
+  assert.equal(call.body.values[0].length, 8, "eight values");
+});
+
+test("Inquiries from all three pages land in ONE tab, one row each, in order", () => {
   const env = ready();
   Object.keys(SERVICES).forEach((slug, i) => send(env, { service: slug, message: "msg " + i }));
-  assert.deepEqual(env.rows().map((r) => [r[0].value, r[4].value]), [
-    ["INQ-0001", "College Essay Editing"], ["INQ-0002", "Ethics Bowl Tutoring"], ["INQ-0003", "Math Tutoring"],
+  assert.deepEqual(values(env).map((r) => [r[2], r[5]]), [
+    ["College Essay Editing", "msg 0"], ["Ethics Bowl Tutoring", "msg 1"], ["Math Tutoring", "msg 2"],
   ]);
 });
 
@@ -170,7 +182,7 @@ test("T-03 five PDFs totalling ~9.9 MB -> accepted", () => {
   const res = send(env, { files: Array.from({ length: 5 }, (_, i) => ({ name: `f${i}.pdf`, data: pdfBase64(size) })) });
   assert.equal(res.ok, true);
   assert.equal(env.filesIn(env.subfolders()[0]).length, 5);
-  assert.equal(env.rows()[0][6].rich.text, "5 PDFs");
+  assert.equal(env.rows()[0][6].value, 5, "PDF Count");
 });
 
 test("T-03b exactly 10 MB total -> accepted", () => {
@@ -238,46 +250,42 @@ test("File names are sanitized, forced to .pdf and de-duplicated", () => {
 
 console.log("\nInput safety");
 
-test("T-08 formula injection is stored as literal text", () => {
+test("A message starting with = is stored as literal text, not a formula", () => {
   const env = ready();
-  send(env, { name: '=HYPERLINK("http://evil","x")', message: "+1 555 0100" });
-  send(env, { name: "@x", message: "-cmd", email: "other@example.com" });
-  const [a, b] = env.rows();
-  assert.equal(a[2].value, `'=HYPERLINK("http://evil","x")`);
-  assert.equal(a[5].value, "'+1 555 0100");
-  assert.equal(b[2].value, "'@x");
-  assert.equal(b[5].value, "'-cmd");
+  send(env, { name: '=HYPERLINK("http://evil","x")', message: "=SUM(A1:A9)\nthanks" });
+  const [r] = env.rows();
+  assert.equal(r[3].value, '=HYPERLINK("http://evil","x")');
+  assert.equal(r[5].value, "=SUM(A1:A9)\nthanks");
+  assert.ok(!r[3].formula && !r[5].formula, "RAW: never evaluated");
 });
 
-test("T-09 5,000-character message with line breaks kept in full; longer is capped", () => {
+test("5,000-character message kept in full; longer is capped", () => {
   const env = ready();
   const msg = ("Line of text.\n").repeat(400).slice(0, 5000);
   send(env, { message: msg + "EXTRA" });
-  assert.equal(env.rows()[0][5].value.length, 5000);
-  assert.ok(env.rows()[0][5].value.includes("\n"));
+  assert.equal(values(env)[0][5].length, 5000);
   assert.ok(env.state.mail[0].body.includes(msg.trim()));
 });
 
-test("T-10 Unicode name and plus-address email", () => {
+test("Unicode name and plus-address email", () => {
   const env = ready();
   send(env, { name: "José 王小明", email: "jane+test@example.co.uk" });
-  const [r] = env.rows();
-  assert.equal(r[2].value, "José 王小明");
-  assert.equal(r[3].rich.link, "mailto:jane+test@example.co.uk");
-  assert.ok(env.subfolders().length === 0);
+  assert.deepEqual(values(env)[0].slice(3, 5), ["José 王小明", "jane+test@example.co.uk"]);
 });
 
-test("Missing name/message and invalid emails are rejected", () => {
+test("Missing required fields and invalid emails create no rows", () => {
   const env = ready();
   assert.equal(send(env, { name: "  " }).error, "Please fill in your name and message.");
   assert.equal(send(env, { message: "" }).error, "Please fill in your name and message.");
+  assert.equal(send(env, { email: "" }).error, "Please enter a valid email.");
   for (const email of ["nope", "a@b", "a@b.com\nBcc: victim@example.com", "a b@c.com", "<a@b.com>"]) {
     assert.equal(send(env, { email }).error, "Please enter a valid email.", email);
   }
   nothingWritten(env);
+  assert.equal(env.state.appends.length, 0);
 });
 
-test("HTML in client text is escaped in the notification email", () => {
+test("HTML in visitor text is escaped in the notification email", () => {
   const env = ready();
   send(env, { name: "<img src=x onerror=alert(1)>", message: "<script>alert(1)</script>" });
   const html = env.state.mail[0].htmlBody;
@@ -291,38 +299,74 @@ test("Subject line cannot carry injected headers", () => {
   assert.ok(!/[\r\n]/.test(env.state.mail[0].subject));
 });
 
-console.log("\nDuplicates and reliability");
+console.log("\nDuplicates, retries and failures");
 
-test("T-12/T-13 the same submission sent again -> one row, original ID returned", () => {
+test("Double click / retries of the same submission -> one row, same Inquiry ID", () => {
   const env = ready();
   const body = inquiry({ files: [{ name: "a.pdf", data: pdfBase64() }] });
   const first = env.post(body);
   const second = env.post(body);
   const third = env.post(body);
-  assert.deepEqual(first, { ok: true, inquiryId: "INQ-0001" });
-  assert.deepEqual(second, { ok: true, inquiryId: "INQ-0001", duplicate: true });
+  assert.deepEqual(first, { ok: true, inquiryId: body.submissionId });
+  assert.deepEqual(second, { ok: true, inquiryId: body.submissionId, duplicate: true });
   assert.deepEqual(third, second);
   assert.equal(env.rows().length, 1);
   assert.equal(env.subfolders().length, 1);
   assert.equal(env.state.mail.length, 1);
 });
 
-test("T-13b retries of a saved submission never hit the rate limit", () => {
+test("Retry after the cache is lost -> the sheet is checked for the Inquiry ID first", () => {
   const env = ready();
   const body = inquiry();
-  for (let i = 0; i < 10; i++) assert.equal(env.post(body).ok, true);
+  env.post(body);
+  env.state.cache.clear();
+  assert.deepEqual(env.post(body), { ok: true, inquiryId: body.submissionId, duplicate: true });
   assert.equal(env.rows().length, 1);
 });
 
-test("T-14 same content from a second tab (new submissionId) -> one row", () => {
+test("Unknown outcome (row written, response lost) -> success, one row; a retry adds nothing", () => {
   const env = ready();
-  send(env, {});
-  const res = send(env, { message: "  my son needs help   with AP Calc BC.  " });
-  assert.equal(res.duplicate, true);
+  const body = inquiry({ files: [{ name: "a.pdf", data: pdfBase64() }] });
+  env.state.appendFailure = "lostResponse";
+  assert.deepEqual(env.post(body), { ok: true, inquiryId: body.submissionId });
+  env.state.appendFailure = null;
+  env.state.cache.clear();
+  assert.equal(env.post(body).duplicate, true);
+  assert.equal(env.rows().length, 1);
+  assert.equal(env.subfolders().filter((f) => !f.trashed).length, 1, "PDFs kept");
+});
+
+test("Response not reporting one updated row -> confirmed by looking the ID up", () => {
+  const env = ready();
+  env.state.appendFailure = "zeroRows";
+  assert.equal(send(env, {}).ok, true);
   assert.equal(env.rows().length, 1);
 });
 
-test("T-15 same person, different message -> two rows", () => {
+test("Simulated Sheets failure -> Joel's error copy, PDFs rolled back, no email; retry keeps the ID", () => {
+  const env = ready();
+  const body = inquiry({ files: [{ name: "a.pdf", data: pdfBase64() }] });
+  env.state.appendFailure = "throw";
+  assert.deepEqual(env.post(body), { ok: false, error: SAVE_FAILED });
+  assert.equal(env.rows().length, 0);
+  assert.ok(env.subfolders().every((f) => f.trashed), "folder trashed");
+  assert.equal(env.state.mail.length, 0);
+  assert.ok(env.state.errors.some((e) => e.includes(body.submissionId)), "error log carries the Inquiry ID");
+
+  env.state.appendFailure = null;
+  assert.deepEqual(env.post(body), { ok: true, inquiryId: body.submissionId }, "retry is saved, not treated as duplicate");
+  assert.equal(env.rows().length, 1);
+});
+
+test("Same content from a second tab (new ID) within 15 minutes -> one row", () => {
+  const env = ready();
+  const first = send(env, {});
+  const res = send(env, { message: "  my son needs help   with AP Calc BC.  " });
+  assert.deepEqual(res, { ok: true, inquiryId: first.inquiryId, duplicate: true });
+  assert.equal(env.rows().length, 1);
+});
+
+test("Same person, different message -> two rows", () => {
   const env = ready();
   send(env, {});
   send(env, { message: "Actually, also SAT math." });
@@ -336,54 +380,26 @@ test("Same message on a different service page -> two rows", () => {
   assert.equal(env.rows().length, 2);
 });
 
-test("T-16 many distinct submissions -> unique sequential IDs, nothing overwritten", () => {
+test("Many distinct submissions -> unique IDs, nothing overwritten, filter grows with the sheet", () => {
   const env = ready();
-  for (let i = 0; i < 15; i++) send(env, { email: `p${i}@example.com`, message: `m${i}` });
-  assert.deepEqual(env.rows().map((r) => r[0].value), Array.from({ length: 15 }, (_, i) => `INQ-${String(i + 1).padStart(4, "0")}`));
-  assert.deepEqual(env.rows().map((r) => r[3].value), Array.from({ length: 15 }, (_, i) => `p${i}@example.com`));
+  const ids = [];
+  for (let i = 0; i < 15; i++) ids.push(send(env, { email: `p${i}@example.com`, message: `m${i}` }).inquiryId);
+  assert.deepEqual(values(env).map((r) => r[1]), ids);
+  assert.deepEqual(values(env).map((r) => r[4]), Array.from({ length: 15 }, (_, i) => `p${i}@example.com`));
+  const raw = env.sheet()._raw;
+  assert.equal(raw.filter.numRows, raw.maxRows);
 });
 
-test("T-17 sheet write failure -> error, PDF subfolder rolled back (trashed)", () => {
-  const env = ready();
-  env.state.failSheetWrite = true;
-  const res = send(env, { files: [{ name: "a.pdf", data: pdfBase64() }] });
-  assert.equal(res.ok, false);
-  assert.match(res.error, /Something went wrong/);
-  assert.ok(env.subfolders().every((f) => f.trashed), "folder trashed");
-  assert.equal(env.state.mail.length, 0);
-  env.state.failSheetWrite = false;
-  assert.equal(send(env, { files: [{ name: "a.pdf", data: pdfBase64() }] }).ok, true, "retry after failure is not treated as duplicate");
-});
-
-test("Busy lock -> friendly error, nothing written", () => {
+test("Busy lock -> Joel's error copy, nothing written", () => {
   const env = ready();
   env.state.lockAvailable = false;
-  assert.equal(send(env, {}).ok, false);
+  assert.deepEqual(send(env, {}), { ok: false, error: SAVE_FAILED });
   nothingWritten(env);
-});
-
-test("Inquiry ID counter recovers from the sheet if the property is lost", () => {
-  const env = ready();
-  send(env, {});
-  send(env, { message: "two" });
-  delete env.state.props.INQ_NEXT_SEQ;
-  assert.equal(send(env, { message: "three" }).inquiryId, "INQ-0003");
-});
-
-test("Sheet grows past its initial size and keeps filter range in step", () => {
-  const env = ready();
-  const raw = env.sheet()._raw;
-  // Pretend the sheet is nearly full.
-  for (let i = 2; i < raw.maxRows; i++) (raw.cells[i - 1] ??= [])[0] = { value: "INQ-OLD" };
-  const res = send(env, {});
-  assert.equal(res.ok, true);
-  assert.ok(raw.maxRows > 1000);
-  assert.equal(raw.filter.numRows, raw.maxRows);
 });
 
 console.log("\nSecurity and abuse");
 
-test("T-19 GET returns only {ok:true}; unknown service rejected", () => {
+test("GET returns only {ok:true}; unknown service rejected", () => {
   const env = ready();
   send(env, {});
   assert.deepEqual(env.get(), { ok: true });
@@ -392,12 +408,12 @@ test("T-19 GET returns only {ok:true}; unknown service rejected", () => {
   assert.deepEqual(send(env, { service: "hasOwnProperty" }), { ok: false, error: "Unknown service." });
 });
 
-test("T-19b responses never contain other inquiries' data", () => {
+test("Responses never contain other inquiries' data", () => {
   const env = ready();
   send(env, { name: "Secret Person", email: "secret@example.com", message: "private details" });
   const outputs = [
     send(env, { email: "x@example.com", message: "hi" }),
-    send(env, { email: "secret@example.com", message: "private details" }), // fingerprint duplicate
+    send(env, { email: "secret@example.com", message: "private details" }),
     env.get(),
     env.post("not json"),
     env.post("[]"),
@@ -406,19 +422,19 @@ test("T-19b responses never contain other inquiries' data", () => {
   for (const s of ["Secret", "secret@", "private details", "drive.google", "docs.google"]) assert.ok(!all.includes(s), s);
 });
 
-test("T-20 honeypot filled -> silent ok, nothing stored, no email", () => {
+test("Spam trap (website field) filled -> silent ok, nothing stored", () => {
   const env = ready();
   assert.deepEqual(send(env, { website: "http://spam" }), { ok: true });
   nothingWritten(env);
 });
 
-test("T-21 submitted in under 3 seconds -> silent ok, nothing stored", () => {
+test("Submitted in under 3 seconds -> silent ok, nothing stored", () => {
   const env = ready();
   assert.deepEqual(send(env, { elapsedMs: 800 }), { ok: true });
   nothingWritten(env);
 });
 
-test("T-22 4th inquiry from one email within 10 minutes -> rate limited", () => {
+test("4th inquiry from one email within 10 minutes -> rate limited", () => {
   const env = ready();
   for (let i = 0; i < 3; i++) assert.equal(send(env, { message: `msg ${i}` }).ok, true);
   const res = send(env, { message: "msg 4", email: "JANE@example.com" });
@@ -433,11 +449,10 @@ test("Site-wide limit: 21st inquiry within 10 minutes -> rate limited", () => {
   assert.match(send(env, { email: "late@example.com" }).error, /Too many inquiries/);
 });
 
-test("T-24 uploads folder shared by link -> PDFs refused, owner warned once", () => {
+test("Uploads folder shared by link -> PDFs refused, owner warned once", () => {
   const env = ready();
   env.rootFolder().access = "ANYONE_WITH_LINK";
-  const res = send(env, { files: [{ name: "a.pdf", data: pdfBase64() }] });
-  assert.equal(res.ok, false);
+  assert.equal(send(env, { files: [{ name: "a.pdf", data: pdfBase64() }] }).ok, false);
   send(env, { files: [{ name: "b.pdf", data: pdfBase64() }], message: "again" });
   assert.equal(env.rows().length, 0);
   assert.equal(env.subfolders().length, 0);
@@ -445,7 +460,7 @@ test("T-24 uploads folder shared by link -> PDFs refused, owner warned once", ()
   assert.match(env.state.mail[0].subject, /uploads folder is shared/);
 });
 
-test("Oversized body and malformed JSON are refused cheaply", () => {
+test("Oversized body, malformed JSON and bad IDs are refused cheaply", () => {
   const env = ready();
   assert.equal(env.post("x".repeat(Math.ceil(14.5 * 1024 * 1024) + 1)).ok, false);
   assert.equal(env.post("{bad json").ok, false);
@@ -454,11 +469,14 @@ test("Oversized body and malformed JSON are refused cheaply", () => {
   nothingWritten(env);
 });
 
-test("Logs never contain client data", () => {
+test("Logs never contain names, emails or messages", () => {
   const env = ready();
   env.state.failMail = true;
   send(env, { name: "Logged Name", email: "logged@example.com", message: "logged message" });
+  env.state.appendFailure = "throw";
+  send(env, { name: "Logged Name", email: "logged@example.com", message: "another logged message" });
   const logs = env.state.logs.concat(env.state.errors).join("\n");
+  assert.ok(env.state.errors.length >= 2);
   for (const s of ["Logged Name", "logged@example.com", "logged message"]) assert.ok(!logs.includes(s), s);
 });
 
@@ -472,20 +490,20 @@ test("Spreadsheet and uploads folder are never shared by the script", () => {
 
 console.log("\nNotifications");
 
-test("T-31 email failure -> visitor still succeeds, row flagged with a note", () => {
+test("Notification failure -> inquiry still succeeds, failure recorded on the row", () => {
   const env = ready();
   env.state.failMail = true;
   const res = send(env, {});
-  assert.deepEqual(res, { ok: true, inquiryId: "INQ-0001" });
-  const [r] = env.rows();
-  assert.match(r[0].note, /Notification email failed/);
+  assert.equal(res.ok, true);
+  assert.equal(res.error, undefined);
+  assert.match(env.rows()[0][1].note, /Notification email failed/);
 });
 
 test("Email quota exhausted -> still saved, row flagged", () => {
   const env = ready();
   env.state.mailQuota = 0;
   assert.equal(send(env, {}).ok, true);
-  assert.match(env.rows()[0][0].note, /quota/);
+  assert.match(env.rows()[0][1].note, /quota/);
 });
 
 test("NOTIFY_EMAIL Script Property overrides the default recipient", () => {
@@ -495,19 +513,23 @@ test("NOTIFY_EMAIL Script Property overrides the default recipient", () => {
   assert.equal(env.state.mail[0].to, "owner@example.com");
 });
 
-test("Email includes a direct link to the spreadsheet row", () => {
+test("Email links straight to the new row", () => {
   const env = ready();
   send(env, {});
-  assert.match(env.state.mail[0].body, /#gid=\d+&range=A2/);
+  send(env, { message: "second" });
+  assert.match(env.state.mail[1].body, /#gid=\d+&range=A3/);
 });
 
 console.log("\nCompatibility and migration");
 
-test("Legacy payload (current website, no v/submissionId/elapsedMs) still works", () => {
+test("Payload without a submissionId still works and gets a server-made UUID", () => {
   const env = ready();
-  const res = env.post({ service: "ethics-bowl-tutoring", name: "Old Site", email: "old@example.com", message: "hi", website: "", files: [] });
-  assert.deepEqual(res, { ok: true, inquiryId: "INQ-0001" });
-  assert.equal(env.post({ service: "ethics-bowl-tutoring", name: "Old Site", email: "old@example.com", message: "hi", website: "", files: [] }).duplicate, true);
+  const payload = { service: "ethics-bowl-tutoring", name: "Old Site", email: "old@example.com", message: "hi", website: "", files: [] };
+  const res = env.post(payload);
+  assert.equal(res.ok, true);
+  assert.match(res.inquiryId, UUID);
+  assert.equal(values(env)[0][1], res.inquiryId);
+  assert.equal(env.post(payload).duplicate, true, "same content again is caught by the content check");
 });
 
 test("migrateLegacy: dry run writes nothing; real run imports in date order and moves PDFs", () => {
@@ -527,17 +549,17 @@ test("migrateLegacy: dry run writes nothing; real run imports in date order and 
   env.sandbox.migrateLegacyDryRun();
   assert.equal(env.rows().length, 0);
   env.sandbox.migrateLegacy(false);
-  const rows = env.rows();
-  assert.deepEqual(rows.map((r) => [r[0].value, r[2].value, r[4].value]), [
-    ["INQ-0001", "Earlier", "College Essay Editing"],
-    ["INQ-0002", "Later", "Math Tutoring"],
+  const rows = values(env);
+  assert.deepEqual(rows.map((r) => [r[0], r[2], r[3], r[5], r[6], r[7]]), [
+    ["2026-09-01T10:00:00Z", "College Essay Editing", "Earlier", "=first", 1, "New"],
+    ["2026-10-02T10:00:00Z", "Math Tutoring", "Later", "second", 0, "New"],
   ]);
-  assert.equal(rows[0][5].value, "'=first");
-  assert.equal(rows[0][6].rich.text, "1 PDF");
-  assert.equal(f1.folder.name, "INQ-0001 - Earlier - College Essay Editing");
+  assert.match(rows[0][1], UUID);
+  assert.ok(f1.folder.name.includes("Earlier - College Essay Editing"));
   assert.equal(legacy.getName(), "Website inquiries (archived)");
   assert.throws(() => env.sandbox.migrateLegacy(false), /already ran/);
-  assert.equal(send(env, {}).inquiryId, "INQ-0003", "live inquiries continue the sequence");
+  assert.equal(send(env, {}).ok, true);
+  assert.equal(env.rows().length, 3);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

@@ -32,4 +32,4 @@ http.createServer((req, res) => {
   const chunks = [];
   req.on("data", (c) => chunks.push(c));
   req.on("end", () => send(res, 200, env.post(Buffer.concat(chunks).toString("utf8"))));
-}).listen(PORT, () => console.log(`Mock Client Inquiries API on http://localhost:${PORT}`));
+}).listen(PORT, () => console.log(`Mock Website Service Inquiries API on http://localhost:${PORT}`));

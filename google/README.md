@@ -1,129 +1,145 @@
-# Client Inquiries: setup and deployment
+# Website Service Inquiries: setup and deployment
 
-The inquiry forms on all three service pages (College Essay Editing, Ethics Bowl
-Tutoring, Math Tutoring) send submissions to one Google Apps Script web app,
-`inquiry-form.gs`. For each inquiry it:
+The inquiry forms on the three service pages send submissions to one Google
+Apps Script web app, `inquiry-form.gs`. Every successful inquiry becomes
+**one new row** in the private Google Sheet **Website Service Inquiries**, tab
+**Inquiries**:
 
-- adds one row to the master sheet **Client Inquiries** (tab "Inquiries"):
-  Inquiry ID, Date and time submitted, Name, Email, Service requested,
-  What would you like help with?, Uploaded PDFs, Client status, Last contacted,
-  Next follow up, Notes,
-- saves any PDFs to a private Drive folder, **Client Inquiries - Uploads**, in
-  a subfolder for that inquiry (`INQ-0042 - Jane Doe - Math Tutoring`), and
-  links the subfolder in the row,
-- emails a notification with the name, email, service, message and links.
-  Replying to the email replies to the client.
+| Column | Header      | Value |
+|--------|-------------|-------|
+| A | Submitted At | Server-generated timestamp in UTC, ISO 8601 (`2026-12-06T18:47:03Z`) |
+| B | Inquiry ID   | Stable unique ID for the submission (a UUID the form creates once and reuses on every retry) |
+| C | Service      | College Essay Editing, Ethics Bowl Tutoring, or Math Tutoring |
+| D | Name         | Validated name |
+| E | Email        | Validated email |
+| F | Message      | Validated message, line breaks preserved |
+| G | PDF Count    | Number of PDFs accepted, 0 when there are none |
+| H | Status       | `New`. Update it by hand. |
 
-The service is taken from the page the form is on. Visitors never choose it.
+The row is written with `spreadsheets.values.append` on range
+`Inquiries!A1:H`, `majorDimension: "ROWS"`, `valueInputOption: "RAW"` and
+`insertDataOption: "INSERT_ROWS"`, one array of eight values. The response
+must report one updated row. RAW keeps visitor text literal, so a message
+that starts with `=` is stored as text.
 
-## How it stays secure
+Unchanged from before:
 
-- The script runs on Google's servers as the owner ("Execute as: Me"). No API
-  key, token or service-account key exists in the repo, in Vercel or in the
-  browser. The only value the website knows is the web app URL.
-- The endpoint can only **add** inquiries. It never lists, reads back or
-  returns anyone's data; a response contains only the caller's own Inquiry ID.
-- The sheet and uploads folder are private. The script never shares anything,
-  and refuses to save PDFs (and emails you) if the uploads folder is ever
-  shared by link.
-- Every field and file is re-checked on the server: required fields, lengths,
-  a strict email format, the service must be one of the three pages, at most
-  5 PDFs and 10 MB total, and each file must really be a PDF (its content is
-  checked, not its name). Text that looks like a spreadsheet formula is stored
-  as plain text.
-- Duplicates are blocked: the website sends a one-time key per form, so retries
-  and double-clicks save once, and identical content sent twice within 15
-  minutes is saved once.
-- Bots are filtered by a hidden field and a minimum fill time; floods are
-  limited to 3 inquiries per email address and 20 site-wide per 10 minutes.
-- If saving to the sheet fails, the PDFs saved for that inquiry are trashed,
-  so nothing is half-written. If only the email fails, the inquiry is still
-  saved and the Inquiry ID cell gets a note.
+- PDFs (up to 5, 10 MB total, the same on all three pages) are saved to a
+  private Drive folder, **Website Service Inquiries - Uploads**, one
+  subfolder per inquiry. The sheet records only the count.
+- Joel gets an email for each inquiry with the message and links to the PDFs
+  and the row. Replying to that email replies to the visitor.
+- The page decides the service. There is no service selector, and the server
+  only accepts the three service slugs.
+- The hidden `website` field is a spam trap. If it is filled in, the server
+  reports success and stores nothing. It is never written to the sheet.
 
-## One-time setup (about 10 minutes; do it signed in as the owner)
+## Where the code is
 
-The account that does this owns the sheet, the uploads folder and the script.
+| What | File |
+|------|------|
+| The form (all three pages) | `components/site/InquiryForm.tsx`, used by `components/site/ServicePage.tsx` |
+| Page → service | `content/site.ts` (`services[].slug`) |
+| Server handler, validation, Sheets write, Drive, email | `google/inquiry-form.gs` |
+| Apps Script manifest (scopes, Sheets API) | `google/appsscript.json` |
+| Tests | `google/test/run-tests.mjs` (backend), `google/test/serve.mjs` (local mock web app) |
+
+## How it stays private
+
+- **Credentials.** The script runs as its owner ("Execute as: Me"), which is
+  Apps Script's built-in identity. No service-account key, API key or token
+  exists in the repo, in Vercel or in the browser. The browser talks to the
+  web app, and only the web app talks to Google. A dedicated service account
+  is not needed with this setup.
+- **Access.** The endpoint can only add rows. It never lists or returns
+  anyone's data; a response contains only the caller's own Inquiry ID.
+- **Sharing.** The spreadsheet and the uploads folder stay **Restricted**.
+  The script never shares anything, and it refuses to save PDFs (and emails
+  you) if the uploads folder is ever shared by link.
+- **Logs** (script.google.com → project → Executions) contain only the
+  Inquiry ID and the error category, never names, emails, messages or files.
+
+## Success, failure and duplicates
+
+| Situation | What happens |
+|-----------|--------------|
+| Valid inquiry | Success is shown only after the append is confirmed. |
+| Saving fails | The visitor sees "We couldn’t submit your inquiry. Your entries are still here. Please try again." Their entries and selected PDFs stay in the form, and any PDFs saved for that attempt are trashed. |
+| Email notification fails after the row is saved | The inquiry still succeeds. The failure is recorded as a note on the row's Inquiry ID cell. |
+| Double click, or a retry after a timeout | The button is disabled while sending. A retry sends the same Inquiry ID. Under a script lock, the server checks the cache and then column B for that ID before writing, so the inquiry is saved once and the retry is told it succeeded. |
+| Append outcome unknown (error, or a response that doesn't report one row) | The server looks the Inquiry ID up in column B. If the row is there, it counts as saved. |
+| The same content sent again from another tab within 15 minutes | Saved once. |
+
+Remaining limitation: every write goes through one script lock, so two
+requests with the same ID cannot both append. The only remaining gap is when
+Google fails on both the append and the follow-up lookup. The visitor then
+sees the error, and their retry (same ID) finds the row if the write did land.
+A row added to the sheet by hand is not covered by the lock.
+
+## Environment variables and properties
+
+| Where | Name | Value |
+|-------|------|-------|
+| Vercel → Settings → Environment Variables (**Production**) | `NEXT_PUBLIC_INQUIRY_ENDPOINT` | `https://script.google.com/macros/s/PRODUCTION_DEPLOYMENT_ID/exec` |
+| Vercel (**Preview** and **Development**), and `.env.local` | `NEXT_PUBLIC_INQUIRY_ENDPOINT` | `https://script.google.com/macros/s/STAGING_DEPLOYMENT_ID/exec` |
+| Apps Script → Project Settings → Script properties | `GOOGLE_SHEETS_SPREADSHEET_ID` | `PLACEHOLDER_SPREADSHEET_ID`. Optional: set it to use a spreadsheet you already have. Leave it unset and `setup` creates one and fills it in. |
+| Apps Script → Script properties | `NOTIFY_EMAIL` | Optional. Defaults to `ji7445@princeton.edu`. |
+
+The web app URL is not a secret; it can only add inquiries. Until
+`NEXT_PUBLIC_INQUIRY_ENDPOINT` is set, **Send inquiry** opens the visitor's
+email app with their message filled in (PDFs can't be attached that way).
+
+## One-time setup (about 10 minutes, signed in as Joel)
+
+Do this twice: once for **staging** (test spreadsheet) and once for
+**production**, so test inquiries never reach the real sheet.
 
 1. Go to <https://script.google.com> → **New project**. Name it
-   "Client Inquiries API". (To upgrade the existing "Website inquiry form"
-   project instead, open it; the web app URL then stays the same.)
+   "Website Service Inquiries" (or "... - STAGING"). To upgrade the existing
+   inquiry project instead, open it; its web app URL then stays the same.
 2. **Project Settings** (gear icon) → tick **Show "appsscript.json" manifest
    file in editor**.
-3. In the editor, replace the contents of `appsscript.json` with
-   `google/appsscript.json`, and the contents of `Code.gs` with
-   `google/inquiry-form.gs`. Save.
-4. Optional: **Project Settings → Script properties → Add**
-   `NOTIFY_EMAIL` = the address that should get notifications. Without it,
-   notifications go to ji7445@princeton.edu.
-5. Choose **setup** in the function menu and click **Run**. Approve the
-   permissions (Sheets, Drive, send email as you). The log prints links to the
-   new spreadsheet and uploads folder. Running `setup` again later is safe; it
-   never touches data rows.
-6. **Deploy → New deployment** → type **Web app**:
-   - Execute as: **Me**
-   - Who has access: **Anyone**
+3. Replace `appsscript.json` with `google/appsscript.json`, and `Code.gs` with
+   `google/inquiry-form.gs`. Save. (The manifest turns on the Google Sheets
+   API advanced service.)
+4. Optional: in **Script properties**, set `GOOGLE_SHEETS_SPREADSHEET_ID` to
+   an existing spreadsheet's ID (the part of its URL between `/d/` and
+   `/edit`). A dedicated **Inquiries** tab is added there.
+5. Choose **setup** in the function menu → **Run**, and approve the
+   permissions (Sheets, Drive, send email as you). The log prints the
+   spreadsheet link and ID and the uploads folder link. `setup` writes the
+   header row, freezes row 1, turns on the filter, and is safe to run again.
+6. **Deploy → New deployment** → **Web app**. Execute as: **Me**. Who has
+   access: **Anyone**. Copy the **Web app URL** (ends in `/exec`). To upgrade
+   an existing deployment, use **Deploy → Manage deployments → Edit →
+   Version: New version**; the URL stays the same.
+7. Put the URLs in Vercel as in the table above and redeploy.
+8. Check that the spreadsheet's **Share → General access** says
+   **Restricted**.
 
-   Click **Deploy** and copy the **Web app URL** (ends in `/exec`).
-   (Upgrading an existing deployment: **Deploy → Manage deployments → Edit →
-   Version: New version**. The URL stays the same.)
-7. In Vercel, **Settings → Environment Variables**, set
-   `NEXT_PUBLIC_INQUIRY_ENDPOINT` to that URL and redeploy.
+### Older inquiries
 
-Until the variable is set, **Send inquiry** opens the visitor's email app with
-their message filled in (PDFs can't be attached that way).
+If the original "Website inquiries" sheet (one tab per service) has real
+inquiries and you are upgrading that same project, it still has the
+`SPREADSHEET_ID` property. After `setup`, run **migrateLegacyDryRun**, check
+the log, then run **migrateLegacy**. It imports the old rows in date order
+into the new layout, moves their PDFs into per-inquiry folders, and renames
+the old sheet "(archived)". It runs only once.
 
-### Staging first (recommended)
-
-Do steps 1–6 twice: once in a project named "Client Inquiries API - STAGING"
-(it creates its own sheet and folder), once for production. In Vercel, give
-**Production** the production URL and **Preview/Development** the staging URL,
-so preview deployments never write to the real sheet. Put the staging URL in
-`.env.local` for local testing.
-
-## Moving over old inquiries
-
-If the old "Website inquiries" sheet has real inquiries and you are upgrading
-the same Apps Script project (so it still has the old `SPREADSHEET_ID`
-property): after `setup`, run **migrateLegacyDryRun** and check the log, then
-run **migrateLegacy**. It imports the old rows in date order with new Inquiry
-IDs, moves their PDFs into per-inquiry folders, and renames the old sheet to
-"(archived)". It can only run once.
-
-## Using the sheet
-
-- **Client status** is a dropdown: New, Contacted, Consultation Scheduled,
-  Active Client, Inactive Client, Declined. New inquiries start as New.
-- **Next follow up** starts at the submission date + 2 days. Overdue follow-ups
-  turn the row red (the date cell bold red); follow-ups due today turn it amber.
-  The highlight disappears when you move the date or set the status to
-  Inactive Client or Declined (those rows turn gray).
-- **Data → Filter views** has saved views for each service, plus
-  "Follow-ups due" and "Open pipeline", each sorted newest first. The filter
-  buttons in the header row filter or sort any column.
-- The header row is frozen; the message and notes columns wrap; email
-  addresses and PDF folder links are clickable. PDF links only open for the
-  owner (or people the folder is explicitly shared with).
-- Re-running `setup` resets the conditional formatting to the rules above.
-
-Where to look if something goes wrong: **script.google.com → project →
-Executions** (logs contain Inquiry IDs and error types, never client details),
-and notes on the Inquiry ID cell for failed notification emails.
-
-Limits: notification emails are capped by Google at 100/day on a personal
-account (1,500/day on Workspace); inquiries keep saving past the cap.
-
-## Changing services or statuses
-
-Edit `SERVICES` or `STATUSES` at the top of `inquiry-form.gs`, paste it into
-the project, run `setup` again, and deploy a new version. The dropdown, colors
-and filter views update. A new service page must also be added to
-`content/site.ts`.
+An 11-column "Client Inquiries" spreadsheet made by the previous version of
+this script is left alone; the new version writes to its own spreadsheet.
 
 ## Tests
 
-`node google/test/run-tests.mjs` runs the backend test suite against an
-in-memory emulation of Apps Script (Sheets, Drive, Mail, Cache, Lock,
-Properties), using the real `inquiry-form.gs`.
+```sh
+node google/test/run-tests.mjs
+```
+
+This runs the real `inquiry-form.gs` against an in-memory emulation of Apps
+Script and the Sheets API. It covers all three service pages, inquiries with
+and without PDFs, missing fields, invalid email, disallowed uploads, a
+message starting with `=`, double submits, retries with an unknown outcome,
+a simulated Sheets failure, and notification failures.
 
 To try the website form end to end without Google:
 
@@ -135,7 +151,14 @@ NEXT_PUBLIC_INQUIRY_ENDPOINT=http://localhost:8787 npm run dev
 Submit on any service page, then open <http://localhost:8787/__state> to see
 the rows, folders and emails that would have been created.
 
-The emulation is not Google. Before going live, also run the checks in
-section 14 of `CLIENT_INQUIRIES_INTEGRATION_PLAN.txt` against the staging
-deployment: real Drive links blocked in an incognito window, filter views,
-conditional formatting and date pickers in the real sheet, and email delivery.
+### Still to check on real Google (staging), before production
+
+The emulation is not Google. On the staging deployment:
+
+1. Submit one inquiry from each service page, one with PDFs and one without.
+   Each should add one row with the right service, email, full message, PDF
+   count and status New.
+2. Submit a message starting with `=`. Column F should show it as text.
+3. Confirm the notification emails arrive and their PDF links open for Joel
+   but not in a signed-out (incognito) window.
+4. Confirm the filter covers new rows and row 1 stays frozen.
