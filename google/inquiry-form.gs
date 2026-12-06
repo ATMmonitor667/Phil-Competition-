@@ -1,17 +1,20 @@
 /**
- * Client Inquiries API — backend for the inquiry forms on joelibabao.com.
+ * Website Service Inquiries — backend for the inquiry forms on joelibabao.com.
  *
- * One Google Apps Script web app receives submissions from every service page.
- * It runs on Google's servers as the account that deployed it ("Execute as: Me"),
- * so no API key, token or service-account secret exists anywhere else.
+ * One Google Apps Script web app receives submissions from the three service
+ * pages (College Essay Editing, Ethics Bowl Tutoring, Math Tutoring). It runs
+ * on Google's servers as the account that deployed it ("Execute as: Me"), so
+ * no API key, token or service-account secret exists anywhere else: the
+ * browser talks to this handler, and only this handler talks to Google.
  *
- * For each inquiry it:
- *   1. validates every field and every PDF server-side,
+ * For each valid inquiry it:
+ *   1. validates every field and every PDF on the server,
  *   2. blocks bots, floods and duplicate submissions,
- *   3. assigns an Inquiry ID (INQ-0001, INQ-0002, ...),
- *   4. saves PDFs into a private Drive subfolder for that inquiry,
- *   5. appends one row to the master sheet "Client Inquiries",
- *   6. emails a notification with links (Reply-To = the client).
+ *   3. saves any PDFs into a private Drive subfolder for that inquiry,
+ *   4. appends ONE row to the "Inquiries" tab of "Website Service Inquiries"
+ *      with spreadsheets.values.append (RAW, INSERT_ROWS), columns A-H:
+ *        Submitted At | Inquiry ID | Service | Name | Email | Message | PDF Count | Status
+ *   5. emails a notification to Joel (Reply-To = the visitor).
  *
  * The endpoint can only ADD inquiries. It never reads back, lists or returns
  * anyone's data; the only thing it returns is the caller's own Inquiry ID.
@@ -24,55 +27,31 @@
 // ---------------------------------------------------------------------------
 
 const CONFIG = {
-  SPREADSHEET_NAME: "Client Inquiries",
+  SPREADSHEET_NAME: "Website Service Inquiries",
   SHEET_NAME: "Inquiries",
-  ROOT_FOLDER_NAME: "Client Inquiries - Uploads",
+  APPEND_RANGE: "Inquiries!A1:H",
+  ROOT_FOLDER_NAME: "Website Service Inquiries - Uploads",
   TIMEZONE: "America/New_York",
 
-  // Public address shown to visitors in error messages and used for notifications
-  // unless the NOTIFY_EMAIL Script Property overrides it.
+  // Public address shown to visitors in error messages and used for
+  // notifications unless the NOTIFY_EMAIL Script Property overrides it.
   PUBLIC_EMAIL: "ji7445@princeton.edu",
 
-  // Page slug -> "Service requested". The website sends the slug of the page the
-  // form is on, so visitors never choose a service. Anything else is rejected.
+  // Page slug -> Service column value. The website sends the slug of the page
+  // the form is on (there is no service selector), and anything else is rejected.
   SERVICES: {
     "college-essay-editing": "College Essay Editing",
     "ethics-bowl-tutoring": "Ethics Bowl Tutoring",
     "math-tutoring": "Math Tutoring",
   },
 
-  HEADERS: [
-    "Inquiry ID",
-    "Date and time submitted",
-    "Name",
-    "Email",
-    "Service requested",
-    "What would you like help with?",
-    "Uploaded PDFs",
-    "Client status",
-    "Last contacted",
-    "Next follow up",
-    "Notes",
-  ],
-  COLUMN_WIDTHS: [90, 160, 160, 220, 170, 420, 110, 190, 120, 120, 320],
-
-  STATUSES: ["New", "Contacted", "Consultation Scheduled", "Active Client", "Inactive Client", "Declined"],
-  CLOSED_STATUSES: ["Inactive Client", "Declined"],
-  OPEN_PIPELINE_STATUSES: ["New", "Contacted", "Consultation Scheduled"],
-  STATUS_COLORS: {
-    "New": { bg: "#E8F0FE", fg: "#1A56DB" },
-    "Contacted": { bg: "#FEF7E0", fg: "#8A5A00" },
-    "Consultation Scheduled": { bg: "#F3E8FD", fg: "#6B21A8" },
-    "Active Client": { bg: "#E6F4EA", fg: "#137333" },
-    "Inactive Client": { bg: "#F1F3F4", fg: "#5F6368" },
-    "Declined": { bg: "#F1F3F4", fg: "#5F6368" },
-  },
-
-  // "Next follow up" for a new inquiry = submitted date + N days. 0 = leave blank.
-  DEFAULT_FOLLOW_UP_DAYS: 2,
+  // Exact column order, A-H.
+  HEADERS: ["Submitted At", "Inquiry ID", "Service", "Name", "Email", "Message", "PDF Count", "Status"],
+  COLUMN_WIDTHS: [180, 290, 170, 160, 220, 420, 90, 100],
+  NEW_STATUS: "New",
 
   MAX_FILES: 5,
-  MAX_TOTAL_BYTES: 10 * 1024 * 1024, // 10 MB, same limit as the website
+  MAX_TOTAL_BYTES: 10 * 1024 * 1024, // 10 MB, the same limit the website shows and enforces
   MAX_BODY_CHARS: Math.ceil(14.5 * 1024 * 1024), // 10 MB as base64 + text margin
   MAX_TEXT: { name: 200, email: 320, message: 5000, fileName: 120, folderName: 100 },
 
@@ -85,19 +64,20 @@ const CONFIG = {
   LOCK_WAIT_MS: 30000,
 };
 
-// Script Property names. Distinct from the legacy SPREADSHEET_ID / FOLDER_ID so
-// the old "Website inquiries" sheet is never touched by mistake.
+// Script Property names (Project Settings -> Script properties).
 const PROP = {
+  // ID of the target spreadsheet. Set it yourself to use an existing
+  // spreadsheet (a dedicated "Inquiries" tab is added there); otherwise
+  // setup() creates "Website Service Inquiries" and stores its ID here.
+  SPREADSHEET_ID: "GOOGLE_SHEETS_SPREADSHEET_ID",
+  ROOT_FOLDER_ID: "INQUIRY_UPLOADS_FOLDER_ID",
   NOTIFY_EMAIL: "NOTIFY_EMAIL",
-  SPREADSHEET_ID: "INQ_SPREADSHEET_ID",
-  ROOT_FOLDER_ID: "INQ_ROOT_FOLDER_ID",
-  NEXT_SEQ: "INQ_NEXT_SEQ",
   MIGRATED: "INQ_MIGRATED",
+  // The original "Website inquiries" sheet (one tab per service), if any.
   LEGACY_SPREADSHEET_ID: "SPREADSHEET_ID",
-  LEGACY_FOLDER_ID: "FOLDER_ID",
 };
 
-const COL = { ID: 1, SUBMITTED: 2, NAME: 3, EMAIL: 4, SERVICE: 5, MESSAGE: 6, PDFS: 7, STATUS: 8, LAST: 9, NEXT: 10, NOTES: 11 };
+const COL = { SUBMITTED: 1, ID: 2, SERVICE: 3, NAME: 4, EMAIL: 5, MESSAGE: 6, PDFS: 7, STATUS: 8 };
 const NUM_COLS = CONFIG.HEADERS.length;
 
 /** Error whose message is safe to show to a visitor. */
@@ -111,24 +91,20 @@ function UserError(message) {
 
 /**
  * Run once from the editor (and again after changing CONFIG). Idempotent:
- * creates or updates the spreadsheet, formatting, dropdown, conditional
- * formatting, filters, filter views and the private uploads folder.
- * Never touches existing data rows.
+ * creates or reuses the spreadsheet and its "Inquiries" tab, writes the
+ * header row, freezes it, turns on the filter and creates the private
+ * uploads folder. Never touches existing data rows.
  */
 function setup() {
   const ss = getSpreadsheet_();
-  ss.setSpreadsheetTimeZone(CONFIG.TIMEZONE);
   const sheet = getSheet_(ss);
   formatSheet_(sheet);
-  applyConditionalFormatting_(sheet);
-  applyFilters_(ss, sheet);
 
   const folder = getRootFolder_();
   assertPrivate_(folder);
 
-  syncNextSeq_(sheet);
-
   Logger.log("Spreadsheet: " + ss.getUrl());
+  Logger.log("Spreadsheet ID (" + PROP.SPREADSHEET_ID + "): " + ss.getId());
   Logger.log("Uploads folder (private): " + folder.getUrl());
   Logger.log("Notifications go to: " + notifyEmail_());
 }
@@ -138,12 +114,14 @@ function doGet() {
 }
 
 function doPost(e) {
+  const ctx = { id: "" };
   try {
-    return json_(handleInquiry_(e));
+    return json_(handleInquiry_(e, ctx));
   } catch (err) {
     if (err instanceof UserError) return json_({ ok: false, error: err.message });
-    console.error("doPost failed: " + errorType_(err));
-    return json_({ ok: false, error: genericError_() });
+    // Inquiry ID and error category only. Never names, emails, messages or files.
+    console.error("inquiry " + (ctx.id || "-") + " failed: " + errorType_(err));
+    return json_({ ok: false, error: saveFailedMessage_() });
   }
 }
 
@@ -151,33 +129,34 @@ function doPost(e) {
 // Pipeline
 // ---------------------------------------------------------------------------
 
-function handleInquiry_(e) {
+function handleInquiry_(e, ctx) {
   // 1. Size guard before parsing, so oversized bodies are cheap to refuse.
   const post = e && e.postData;
   const raw = post && typeof post.contents === "string" ? post.contents : "";
-  if (!raw) throw new UserError(genericError_());
+  if (!raw) throw new UserError(saveFailedMessage_());
   if (raw.length > CONFIG.MAX_BODY_CHARS) throw new UserError("Attachments must total 10 MB or less.");
 
   let data;
   try {
     data = JSON.parse(raw);
   } catch (parseErr) {
-    throw new UserError(genericError_());
+    throw new UserError(saveFailedMessage_());
   }
-  if (!data || typeof data !== "object" || Array.isArray(data)) throw new UserError(genericError_());
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new UserError(saveFailedMessage_());
 
-  // 2. Bot checks: pretend success, store nothing, so bots learn nothing.
+  // 2. Spam checks (existing behaviour): the hidden "website" field and a
+  //    minimum fill time. Pretend success and store nothing, so bots learn nothing.
   if (data.website) return { ok: true };
   if (typeof data.elapsedMs === "number" && data.elapsedMs >= 0 && data.elapsedMs < CONFIG.MIN_FILL_MS) return { ok: true };
 
   // 3. Validate fields (the server is the source of truth).
   const inquiry = validateFields_(data);
+  ctx.id = inquiry.id;
 
-  // A retry of an inquiry that was already saved gets its original ID back
-  // without counting against the rate limit.
-  if (inquiry.submissionId) {
-    const seen = CacheService.getScriptCache().get("sub:" + inquiry.submissionId);
-    if (seen) return { ok: true, inquiryId: seen, duplicate: true };
+  // A retry of a submission that was already saved gets its ID back without
+  // counting against the rate limit.
+  if (inquiry.fromClient && CacheService.getScriptCache().get("sub:" + inquiry.id)) {
+    return { ok: true, inquiryId: inquiry.id, duplicate: true };
   }
 
   // 4. Rate limits (per email address and site-wide).
@@ -187,27 +166,29 @@ function handleInquiry_(e) {
   const files = validateFiles_(data.files);
   inquiry.fingerprint = fingerprint_(inquiry, files);
 
-  // 6-12. Everything that reads-then-writes shared state happens under the lock.
+  // 6. Everything that reads-then-writes shared state happens under the lock,
+  //    so two requests carrying the same Inquiry ID can never both append.
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(CONFIG.LOCK_WAIT_MS)) throw new UserError(genericError_());
+  if (!lock.tryLock(CONFIG.LOCK_WAIT_MS)) throw new UserError(saveFailedMessage_());
   let saved;
   try {
-    const existing = findDuplicate_(inquiry);
+    const ss = getSpreadsheet_();
+    const existing = findDuplicate_(ss, inquiry);
     if (existing) return { ok: true, inquiryId: existing, duplicate: true };
 
-    saved = saveInquiry_(inquiry, files);
-    rememberDedupeKeys_(inquiry, saved.id);
+    saved = saveInquiry_(ss, inquiry, files);
+    rememberDedupeKeys_(inquiry);
   } finally {
     lock.releaseLock();
   }
 
-  // 13. Notify. A failure here must not fail the submission: the inquiry IS saved,
-  //     and reporting an error would make the visitor resubmit.
+  // 7. Notify. The inquiry IS saved, so a failure here is recorded separately
+  //    and never reported to the visitor (who would otherwise submit again).
   try {
     sendNotification_(saved);
   } catch (mailErr) {
-    console.error(saved.id + " notify failed: " + errorType_(mailErr));
-    flagRow_(saved, "Notification email failed " + now_() + ": " + String(mailErr && mailErr.message || mailErr).slice(0, 200));
+    console.error("inquiry " + saved.id + " notification failed: " + errorType_(mailErr));
+    flagRow_(saved, "Notification email failed " + now_() + ": " + errorType_(mailErr));
   }
 
   return { ok: true, inquiryId: saved.id };
@@ -223,21 +204,24 @@ function validateFields_(data) {
   if (!name || !message) throw new UserError("Please fill in your name and message.");
   if (!isValidEmail_(email)) throw new UserError("Please enter a valid email.");
 
-  let submissionId = "";
+  // The website creates one ID per filled-in form and resends it on every
+  // retry, so the Inquiry ID is stable across retries of the same submission.
+  let id = "";
   if (data.submissionId != null && data.submissionId !== "") {
-    submissionId = String(data.submissionId).toLowerCase();
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(submissionId)) {
-      throw new UserError(genericError_());
+    id = String(data.submissionId).toLowerCase();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
+      throw new UserError(saveFailedMessage_());
     }
   }
 
   return {
+    id: id || Utilities.getUuid().toLowerCase(),
+    fromClient: !!id,
     service: service,
     serviceName: CONFIG.SERVICES[service],
     name: name,
     email: email,
     message: message,
-    submissionId: submissionId,
   };
 }
 
@@ -273,11 +257,9 @@ function validateFiles_(input) {
   });
 }
 
-function saveInquiry_(inquiry, files) {
-  const ss = getSpreadsheet_();
-  const sheet = getSheet_(ss);
-  const id = nextInquiryId_(sheet);
-  const submitted = new Date();
+/** Caller must hold the lock. */
+function saveInquiry_(ss, inquiry, files) {
+  const submittedAt = isoUtc_(new Date());
 
   // Drive: one private subfolder per inquiry, only when PDFs were attached.
   let folder = null;
@@ -285,10 +267,11 @@ function saveInquiry_(inquiry, files) {
   if (files.length) {
     const root = getRootFolder_();
     assertPrivate_(root);
-    const folderName = sanitizeFolderName_(id + " - " + inquiry.name + " - " + inquiry.serviceName);
-    folder = root.createFolder(folderName);
+    folder = root.createFolder(sanitizeFolderName_(
+      submittedAt.slice(0, 10) + " - " + inquiry.name + " - " + inquiry.serviceName + " - " + inquiry.id.slice(0, 8)
+    ));
     try {
-      folder.setDescription("Inquiry " + id + ", submitted " + formatStamp_(submitted));
+      folder.setDescription("Inquiry " + inquiry.id + ", submitted " + submittedAt);
       files.forEach(function (f) {
         // Files inherit the root folder's private sharing. Nothing is ever shared.
         const file = folder.createFile(Utilities.newBlob(f.bytes, "application/pdf", f.name));
@@ -300,92 +283,99 @@ function saveInquiry_(inquiry, files) {
     }
   }
 
-  // Sheet: write the row. On failure, roll back the Drive folder so nothing is orphaned.
+  // Sheet: one row, A-H. On failure, roll back the Drive folder so nothing is orphaned.
   let row;
   try {
-    row = writeRow_(sheet, {
-      id: id,
-      submitted: submitted,
-      name: inquiry.name,
-      email: inquiry.email,
-      serviceName: inquiry.serviceName,
-      message: inquiry.message,
-      fileCount: savedFiles.length,
-      folderUrl: folder ? folder.getUrl() : "",
-      status: "New",
-      nextFollowUp: CONFIG.DEFAULT_FOLLOW_UP_DAYS > 0 ? addDays_(submitted, CONFIG.DEFAULT_FOLLOW_UP_DAYS) : "",
-    });
+    row = appendRow_(ss, inquiry.id, [
+      submittedAt,
+      inquiry.id,
+      inquiry.serviceName,
+      inquiry.name,
+      inquiry.email,
+      inquiry.message,
+      savedFiles.length,
+      CONFIG.NEW_STATUS,
+    ]);
   } catch (sheetErr) {
     if (folder) trashQuietly_(folder);
     throw sheetErr;
   }
 
   return {
-    id: id,
+    id: inquiry.id,
     row: row,
-    sheet: sheet,
     spreadsheet: ss,
-    submitted: submitted,
+    submittedAt: submittedAt,
     inquiry: inquiry,
     folderUrl: folder ? folder.getUrl() : "",
     files: savedFiles,
   };
 }
 
-/** Appends one inquiry row. Returns its row number. Caller must hold the lock. */
-function writeRow_(sheet, r) {
-  const row = Math.max(sheet.getLastRow(), 1) + 1;
-  // Keep the last row empty and grow the sheet from inside, so the filter,
-  // dropdown, date validation and conditional formatting ranges grow with it.
-  if (row >= sheet.getMaxRows()) sheet.insertRowsBefore(sheet.getMaxRows(), 500);
-
-  sheet.getRange(row, 1, 1, NUM_COLS).setValues([[
-    r.id,
-    r.submitted,
-    guardFormula_(r.name),
-    "", // email: rich text below
-    r.serviceName,
-    guardFormula_(r.message),
-    "", // PDFs: rich text below
-    r.status || "New",
-    r.lastContacted || "",
-    r.nextFollowUp || "",
-    r.notes ? guardFormula_(r.notes) : "",
-  ]]);
-
-  // Rich-text links (not =HYPERLINK formulas), so no formula is ever built from client input.
-  if (r.email) {
-    sheet.getRange(row, COL.EMAIL).setRichTextValue(
-      SpreadsheetApp.newRichTextValue().setText(r.email).setLinkUrl("mailto:" + r.email).build()
+/**
+ * Appends exactly one row with spreadsheets.values.append and returns its row
+ * number. RAW keeps visitor text literal, even a message that starts with "=".
+ * If the outcome is unknown (an exception, or a response that does not report
+ * one updated row), the sheet is checked for the Inquiry ID before giving up,
+ * so a write that did land is never reported as a failure.
+ */
+function appendRow_(ss, id, values) {
+  let response = null;
+  let writeErr = null;
+  try {
+    response = Sheets.Spreadsheets.Values.append(
+      { majorDimension: "ROWS", values: [values] },
+      ss.getId(),
+      CONFIG.APPEND_RANGE,
+      { valueInputOption: "RAW", insertDataOption: "INSERT_ROWS" }
     );
+  } catch (err) {
+    writeErr = err;
   }
-  if (r.fileCount > 0 && r.folderUrl) {
-    const label = r.fileCount === 1 ? "1 PDF" : r.fileCount + " PDFs";
-    sheet.getRange(row, COL.PDFS).setRichTextValue(
-      SpreadsheetApp.newRichTextValue().setText(label).setLinkUrl(r.folderUrl).build()
-    );
+
+  const updates = response && response.updates;
+  if (updates && updates.updatedRows === 1) {
+    const m = /![A-Z]+(\d+)/.exec(String(updates.updatedRange || ""));
+    return m ? Number(m[1]) : findRowById_(ss, id);
   }
-  SpreadsheetApp.flush();
-  return row;
+
+  const row = findRowById_(ss, id);
+  if (row) return row;
+  throw writeErr || new Error("Append did not report exactly one updated row");
+}
+
+/** Row number holding this Inquiry ID in column B, or 0. */
+function findRowById_(ss, id) {
+  const res = Sheets.Spreadsheets.Values.get(ss.getId(), CONFIG.SHEET_NAME + "!B:B", { majorDimension: "COLUMNS" });
+  const column = (res && res.values && res.values[0]) || [];
+  for (let i = 1; i < column.length; i++) {
+    if (String(column[i]).toLowerCase() === id) return i + 1;
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
-// Duplicates, rate limits, IDs
+// Duplicates and rate limits
 // ---------------------------------------------------------------------------
 
-function findDuplicate_(inquiry) {
+/** Returns the Inquiry ID of an already-saved copy of this inquiry, or "". Caller must hold the lock. */
+function findDuplicate_(ss, inquiry) {
   const cache = CacheService.getScriptCache();
-  if (inquiry.submissionId) {
-    const bySubmission = cache.get("sub:" + inquiry.submissionId);
-    if (bySubmission) return bySubmission;
+  if (inquiry.fromClient) {
+    if (cache.get("sub:" + inquiry.id)) return inquiry.id;
+    // Durable check: the cache can be evicted, the sheet cannot.
+    if (findRowById_(ss, inquiry.id)) {
+      cache.put("sub:" + inquiry.id, "1", CONFIG.DEDUPE_SUBMISSION_SECONDS);
+      return inquiry.id;
+    }
   }
-  return cache.get("fp:" + inquiry.fingerprint);
+  return cache.get("fp:" + inquiry.fingerprint) || "";
 }
 
-function rememberDedupeKeys_(inquiry, id) {
+function rememberDedupeKeys_(inquiry) {
   const cache = CacheService.getScriptCache();
-  if (inquiry.submissionId) cache.put("sub:" + inquiry.submissionId, id, CONFIG.DEDUPE_SUBMISSION_SECONDS);
-  cache.put("fp:" + inquiry.fingerprint, id, CONFIG.DEDUPE_FINGERPRINT_SECONDS);
+  if (inquiry.fromClient) cache.put("sub:" + inquiry.id, "1", CONFIG.DEDUPE_SUBMISSION_SECONDS);
+  cache.put("fp:" + inquiry.fingerprint, inquiry.id, CONFIG.DEDUPE_FINGERPRINT_SECONDS);
 }
 
 /** Same service + email + message + attachment sizes = the same inquiry. */
@@ -411,47 +401,23 @@ function enforceRateLimits_(email) {
   cache.putAll({ [emailKey]: String(perEmail + 1), [globalKey]: String(global + 1) }, ttl);
 }
 
-/** Next "INQ-0042". Caller must hold the lock. */
-function nextInquiryId_(sheet) {
-  const props = PropertiesService.getScriptProperties();
-  let seq = Number(props.getProperty(PROP.NEXT_SEQ));
-  if (!seq || seq < 1) seq = highestSeqInSheet_(sheet) + 1;
-  props.setProperty(PROP.NEXT_SEQ, String(seq + 1));
-  return "INQ-" + String(seq).padStart(4, "0");
-}
-
-function syncNextSeq_(sheet) {
-  const props = PropertiesService.getScriptProperties();
-  const fromSheet = highestSeqInSheet_(sheet) + 1;
-  const current = Number(props.getProperty(PROP.NEXT_SEQ)) || 0;
-  if (current < fromSheet) props.setProperty(PROP.NEXT_SEQ, String(fromSheet));
-}
-
-function highestSeqInSheet_(sheet) {
-  const last = sheet.getLastRow();
-  if (last < 2) return 0;
-  return sheet.getRange(2, COL.ID, last - 1, 1).getValues().reduce(function (max, r) {
-    const m = /^INQ-(\d+)$/.exec(String(r[0]));
-    return m ? Math.max(max, Number(m[1])) : max;
-  }, 0);
-}
-
 // ---------------------------------------------------------------------------
-// Email notification
+// Email notification (existing delivery, kept)
 // ---------------------------------------------------------------------------
 
 function sendNotification_(saved) {
   if (MailApp.getRemainingDailyQuota() < 1) throw new Error("Daily email quota used up");
 
   const q = saved.inquiry;
-  const rowUrl = saved.spreadsheet.getUrl() + "#gid=" + saved.sheet.getSheetId() + "&range=A" + saved.row;
-  const received = formatStamp_(saved.submitted) + " (" + CONFIG.TIMEZONE + ")";
+  const sheet = saved.spreadsheet.getSheetByName(CONFIG.SHEET_NAME);
+  const rowUrl = saved.spreadsheet.getUrl() + "#gid=" + sheet.getSheetId() + "&range=A" + saved.row;
   const count = saved.files.length;
-  const subject = oneLine_("New inquiry: " + q.serviceName + " - " + q.name + " (" + saved.id + ")").slice(0, 200);
+  const shortId = saved.id.slice(0, 8);
+  const subject = oneLine_("New inquiry: " + q.serviceName + " - " + q.name + " (" + shortId + ")").slice(0, 200);
 
   const text = [
     "New inquiry " + saved.id,
-    "Received: " + received,
+    "Submitted: " + saved.submittedAt + " (UTC)",
     "",
     "Name:     " + q.name,
     "Email:    " + q.email,
@@ -466,13 +432,13 @@ function sendNotification_(saved) {
           .join("\n")
       : "Attachments: none",
     "",
-    "Open this row in Client Inquiries: " + rowUrl,
+    "Open this row in Website Service Inquiries: " + rowUrl,
   ].join("\n");
 
   const h = escapeHtml_;
   const html =
     '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#202124">' +
-    "<p><strong>New inquiry " + h(saved.id) + "</strong><br>Received: " + h(received) + "</p>" +
+    "<p><strong>New inquiry</strong> " + h(saved.id) + "<br>Submitted: " + h(saved.submittedAt) + " (UTC)</p>" +
     '<table style="border-collapse:collapse">' +
     "<tr><td style=\"padding:2px 12px 2px 0;color:#5f6368\">Name</td><td>" + h(q.name) + "</td></tr>" +
     "<tr><td style=\"padding:2px 12px 2px 0;color:#5f6368\">Email</td><td><a href=\"mailto:" + h(q.email) + "\">" + h(q.email) + "</a></td></tr>" +
@@ -486,7 +452,7 @@ function sendNotification_(saved) {
         saved.files.map(function (f) { return '<li><a href="' + h(f.url) + '">' + h(f.name) + "</a></li>"; }).join("") +
         "</ul>"
       : "<p>Attachments: none</p>") +
-    '<p><a href="' + h(rowUrl) + '">Open this row in Client Inquiries</a></p>' +
+    '<p><a href="' + h(rowUrl) + '">Open this row in Website Service Inquiries</a></p>' +
     "</div>";
 
   MailApp.sendEmail({
@@ -499,9 +465,10 @@ function sendNotification_(saved) {
   });
 }
 
+/** Records a notification failure as a note on the row's Inquiry ID cell. */
 function flagRow_(saved, note) {
   try {
-    const cell = saved.sheet.getRange(saved.row, COL.ID);
+    const cell = saved.spreadsheet.getSheetByName(CONFIG.SHEET_NAME).getRange(saved.row, COL.ID);
     const prev = cell.getNote();
     cell.setNote(prev ? prev + "\n" + note : note);
   } catch (ignored) {}
@@ -513,7 +480,7 @@ function flagRow_(saved, note) {
 
 function getSpreadsheet_() {
   const props = PropertiesService.getScriptProperties();
-  const id = props.getProperty(PROP.SPREADSHEET_ID);
+  const id = String(props.getProperty(PROP.SPREADSHEET_ID) || "").trim();
   if (id) return SpreadsheetApp.openById(id);
   const ss = SpreadsheetApp.create(CONFIG.SPREADSHEET_NAME);
   ss.getSheets()[0].setName(CONFIG.SHEET_NAME);
@@ -524,130 +491,39 @@ function getSpreadsheet_() {
 function getSheet_(ss) {
   let sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
   if (!sheet) sheet = ss.insertSheet(CONFIG.SHEET_NAME, 0);
-  if (sheet.getLastRow() === 0) {
-    sheet.getRange(1, 1, 1, NUM_COLS).setValues([CONFIG.HEADERS]);
+
+  const current = sheet.getRange(1, 1, 1, NUM_COLS).getValues()[0].map(String);
+  const blank = current.every(function (v) { return v === ""; });
+  const matches = current.join("|") === CONFIG.HEADERS.join("|");
+  if (!blank && !matches) {
+    // Never overwrite someone else's data in a supplied spreadsheet.
+    throw new Error('The "' + CONFIG.SHEET_NAME + '" tab already has different headers. ' +
+      "Rename that tab (or point " + PROP.SPREADSHEET_ID + " at another spreadsheet) and run setup again.");
   }
+  if (blank) sheet.getRange(1, 1, 1, NUM_COLS).setValues([CONFIG.HEADERS]);
   return sheet;
 }
 
 function formatSheet_(sheet) {
-  if (sheet.getMaxColumns() > NUM_COLS) sheet.deleteColumns(NUM_COLS + 1, sheet.getMaxColumns() - NUM_COLS);
-  if (sheet.getMaxRows() < 1000) sheet.insertRowsAfter(sheet.getMaxRows(), 1000 - sheet.getMaxRows());
-
-  const header = sheet.getRange(1, 1, 1, NUM_COLS);
-  header.setValues([CONFIG.HEADERS])
-    .setFontWeight("bold")
-    .setBackground("#F1F3F4")
-    .setVerticalAlignment("middle")
-    .setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP);
+  sheet.getRange(1, 1, 1, NUM_COLS).setFontWeight("bold").setBackground("#F1F3F4");
   sheet.setFrozenRows(1);
   CONFIG.COLUMN_WIDTHS.forEach(function (w, i) { sheet.setColumnWidth(i + 1, w); });
 
+  // Whole-column formats, so rows inserted by values.append pick them up.
   const rows = sheet.getMaxRows() - 1;
-  const col = function (c) { return sheet.getRange(2, c, rows, 1); };
+  if (rows > 0) {
+    sheet.getRange(2, 1, rows, NUM_COLS).setVerticalAlignment("top");
+    sheet.getRange(2, COL.MESSAGE, rows, 1).setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP);
+  }
 
-  sheet.getRange(2, 1, rows, NUM_COLS)
-    .setVerticalAlignment("top")
-    .setWrapStrategy(SpreadsheetApp.WrapStrategy.CLIP);
-  col(COL.MESSAGE).setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP);
-  col(COL.NOTES).setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP);
-
-  col(COL.ID).setNumberFormat("@");
-  col(COL.SUBMITTED).setNumberFormat("mmm d, yyyy h:mm am/pm");
-  col(COL.LAST).setNumberFormat("mmm d, yyyy");
-  col(COL.NEXT).setNumberFormat("mmm d, yyyy");
-
-  col(COL.STATUS).setDataValidation(
-    SpreadsheetApp.newDataValidation()
-      .requireValueInList(CONFIG.STATUSES, true)
-      .setAllowInvalid(false)
-      .setHelpText("Choose a status from the list.")
-      .build()
-  );
-  const dateRule = SpreadsheetApp.newDataValidation()
-    .requireDate()
-    .setAllowInvalid(false)
-    .setHelpText("Enter a date (double-click for a date picker).")
-    .build();
-  col(COL.LAST).setDataValidation(dateRule);
-  col(COL.NEXT).setDataValidation(dateRule);
-}
-
-function applyConditionalFormatting_(sheet) {
-  const rows = sheet.getMaxRows() - 1;
-  const range = function (c1, c2) { return sheet.getRange(2, c1, rows, c2 - c1 + 1); };
-  const open = 'AND($H2<>"' + CONFIG.CLOSED_STATUSES.join('",$H2<>"') + '")';
-  const overdue = '=AND($J2<>"",$J2<TODAY(),' + open + ")";
-  const dueToday = '=AND($J2<>"",$J2=TODAY(),' + open + ")";
-  const closed = '=OR($H2="' + CONFIG.CLOSED_STATUSES.join('",$H2="') + '")';
-  const rowWithoutStatus = [range(COL.ID, COL.PDFS), range(COL.LAST, COL.NOTES)];
-
-  // Order matters: for each cell, the first matching rule wins.
-  const rules = [];
-  CONFIG.STATUSES.forEach(function (s) {
-    const c = CONFIG.STATUS_COLORS[s];
-    rules.push(SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo(s)
-      .setBackground(c.bg).setFontColor(c.fg).setRanges([range(COL.STATUS, COL.STATUS)]).build());
-  });
-  rules.push(SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(overdue)
-    .setBackground("#FCE8E6").setFontColor("#B3261E").setBold(true).setRanges([range(COL.NEXT, COL.NEXT)]).build());
-  rules.push(SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(overdue)
-    .setBackground("#FCE8E6").setRanges(rowWithoutStatus).build());
-  rules.push(SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(dueToday)
-    .setBackground("#FEF7E0").setRanges(rowWithoutStatus).build());
-  rules.push(SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(closed)
-    .setFontColor("#9AA0A6").setRanges(rowWithoutStatus).build());
-
-  sheet.setConditionalFormatRules(rules);
-}
-
-/** A basic filter on every column, plus saved filter views per service. */
-function applyFilters_(ss, sheet) {
+  // A filter over the header and every row; appended rows fall inside it.
   const existing = sheet.getFilter();
   if (existing && existing.getRange().getNumRows() < sheet.getMaxRows()) existing.remove();
   if (!sheet.getFilter()) sheet.getRange(1, 1, sheet.getMaxRows(), NUM_COLS).createFilter();
-
-  const sheetId = sheet.getSheetId();
-  const ourTitles = Object.keys(CONFIG.SERVICES).map(function (k) { return CONFIG.SERVICES[k]; })
-    .concat(["Follow-ups due", "Open pipeline"]);
-
-  // Replace only the filter views this script owns.
-  const meta = Sheets.Spreadsheets.get(ss.getId(), { fields: "sheets(properties.sheetId,filterViews(filterViewId,title))" });
-  const requests = [];
-  (meta.sheets || []).forEach(function (s) {
-    if (s.properties.sheetId !== sheetId) return;
-    (s.filterViews || []).forEach(function (fv) {
-      if (ourTitles.indexOf(fv.title) !== -1) requests.push({ deleteFilterView: { filterId: fv.filterViewId } });
-    });
-  });
-
-  const view = function (title, columnIndex, condition) {
-    return {
-      addFilterView: {
-        filter: {
-          title: title,
-          range: { sheetId: sheetId, startRowIndex: 0, startColumnIndex: 0, endColumnIndex: NUM_COLS },
-          sortSpecs: [{ dimensionIndex: COL.SUBMITTED - 1, sortOrder: "DESCENDING" }],
-          filterSpecs: [{ columnIndex: columnIndex, filterCriteria: { condition: condition } }],
-        },
-      },
-    };
-  };
-  Object.keys(CONFIG.SERVICES).forEach(function (slug) {
-    requests.push(view(CONFIG.SERVICES[slug], COL.SERVICE - 1,
-      { type: "TEXT_EQ", values: [{ userEnteredValue: CONFIG.SERVICES[slug] }] }));
-  });
-  const notClosed = 'H2<>"' + CONFIG.CLOSED_STATUSES.join('",H2<>"') + '"';
-  requests.push(view("Follow-ups due", COL.NEXT - 1,
-    { type: "CUSTOM_FORMULA", values: [{ userEnteredValue: '=AND(J2<>"",J2<=TODAY(),' + notClosed + ")" }] }));
-  requests.push(view("Open pipeline", COL.STATUS - 1,
-    { type: "CUSTOM_FORMULA", values: [{ userEnteredValue: '=OR(H2="' + CONFIG.OPEN_PIPELINE_STATUSES.join('",H2="') + '")' }] }));
-
-  Sheets.Spreadsheets.batchUpdate({ requests: requests }, ss.getId());
 }
 
 // ---------------------------------------------------------------------------
-// Drive
+// Drive (PDF storage)
 // ---------------------------------------------------------------------------
 
 function getRootFolder_() {
@@ -694,8 +570,9 @@ function notifyEmail_() {
   return configured && configured.trim() ? configured.trim() : CONFIG.PUBLIC_EMAIL;
 }
 
-function genericError_() {
-  return "Something went wrong. Please email " + CONFIG.PUBLIC_EMAIL + " instead.";
+/** Shown whenever an inquiry could not be saved. The website keeps the visitor's entries. */
+function saveFailedMessage_() {
+  return "We couldn’t submit your inquiry. Your entries are still here. Please try again.";
 }
 
 /** Single-line text: trims, removes control characters, caps length. */
@@ -715,11 +592,6 @@ function cleanMessage_(value, max) {
 function isValidEmail_(email) {
   return email.length <= CONFIG.MAX_TEXT.email &&
     /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/.test(email);
-}
-
-/** Stops spreadsheet formula injection: values starting with = + - @ tab or CR stay text. */
-function guardFormula_(value) {
-  return /^[=+\-@\t\r]/.test(value) ? "'" + value : value;
 }
 
 /** "%PDF-" must appear in the first 1024 bytes (the PDF spec allows a short preamble). */
@@ -772,21 +644,16 @@ function sha256_(s) {
     .join("");
 }
 
-/** Midnight (script timezone) N days after the given date. */
-function addDays_(date, days) {
-  const parts = Utilities.formatDate(date, CONFIG.TIMEZONE, "yyyy-M-d").split("-").map(Number);
-  return new Date(parts[0], parts[1] - 1, parts[2] + days);
-}
-
-function formatStamp_(date) {
-  return Utilities.formatDate(date, CONFIG.TIMEZONE, "MMM d, yyyy h:mm a");
+/** ISO 8601 in UTC, to the second: 2026-12-06T18:47:03Z */
+function isoUtc_(date) {
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 function now_() {
-  return formatStamp_(new Date());
+  return isoUtc_(new Date());
 }
 
-/** Logs only the error type, never client data. */
+/** The error's category for logs, never client data. */
 function errorType_(err) {
   return err && err.name ? err.name + ": " + String(err.message || "").slice(0, 120) : String(err).slice(0, 120);
 }
@@ -796,13 +663,13 @@ function json_(obj) {
 }
 
 // ---------------------------------------------------------------------------
-// One-time migration from the legacy "Website inquiries" spreadsheet
+// One-time migration from the original "Website inquiries" spreadsheet
 // ---------------------------------------------------------------------------
 
 /**
  * Imports rows from the old "Website inquiries" spreadsheet (one tab per
- * service; columns Submitted, Name, Email, Message, PDFs) into Client
- * Inquiries in chronological order, and MOVES their PDFs into per-inquiry
+ * service; columns Submitted, Name, Email, Message, PDFs) into the Inquiries
+ * tab in chronological order, and MOVES their PDFs into per-inquiry
  * subfolders. Run setup() first. Run migrateLegacyDryRun() to preview.
  * Can only run once.
  */
@@ -844,42 +711,31 @@ function migrateLegacy(dryRun) {
   lock.waitLock(CONFIG.LOCK_WAIT_MS);
   try {
     const ss = getSpreadsheet_();
-    const sheet = getSheet_(ss);
-    if (sheet.getLastRow() > 1) Logger.log("Note: Client Inquiries already has rows; imported rows are appended after them.");
+    getSheet_(ss);
     const root = getRootFolder_();
     assertPrivate_(root);
 
     rows.forEach(function (r) {
-      const id = nextInquiryId_(sheet);
-      let folderUrl = "";
+      const id = Utilities.getUuid().toLowerCase();
+      const submittedAt = isNaN(r.submitted.getTime()) ? "" : isoUtc_(r.submitted);
       let moved = 0;
       if (r.fileIds.length) {
-        const folder = root.createFolder(sanitizeFolderName_(id + " - " + r.name + " - " + r.serviceName));
-        folder.setDescription("Inquiry " + id + ", submitted " + formatStamp_(r.submitted) + " (imported)");
+        const folder = root.createFolder(sanitizeFolderName_(
+          submittedAt.slice(0, 10) + " - " + r.name + " - " + r.serviceName + " - " + id.slice(0, 8)
+        ));
+        folder.setDescription("Inquiry " + id + ", submitted " + submittedAt + " (imported)");
         r.fileIds.forEach(function (fid) {
           try {
             DriveApp.getFileById(fid).moveTo(folder);
             moved++;
           } catch (err) {
-            Logger.log(id + ": could not move one file (" + errorType_(err) + ")");
+            Logger.log("inquiry " + id + ": could not move one file (" + errorType_(err) + ")");
           }
         });
-        folderUrl = folder.getUrl();
       }
-      writeRow_(sheet, {
-        id: id,
-        submitted: r.submitted,
-        name: r.name,
-        email: r.email,
-        serviceName: r.serviceName,
-        message: r.message,
-        fileCount: moved,
-        folderUrl: folderUrl,
-        status: "New",
-        nextFollowUp: "",
-      });
+      appendRow_(ss, id, [submittedAt, id, r.serviceName, r.name, r.email, r.message, moved, CONFIG.NEW_STATUS]);
     });
-    props.setProperty(PROP.MIGRATED, new Date().toISOString());
+    props.setProperty(PROP.MIGRATED, now_());
     legacy.rename(legacy.getName() + " (archived)");
     Logger.log("Done. Imported " + rows.length + " inquiries. Legacy sheet renamed to \"" + legacy.getName() + "\".");
   } finally {

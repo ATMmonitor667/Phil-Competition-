@@ -4,7 +4,9 @@
                      + email notifications
 -------------------------------------------------------------------------------
  Prepared:  2026-12-01
- Status:    IMPLEMENTED (see google/README.md). Staging test on real Google pending.
+ Status:    SUPERSEDED (2026-12-06). The sheet now follows Joel's 8-column
+            "Website Service Inquiries" spec. google/README.md is current;
+            the sheet, column and ID details below are historical.
  Principle: Minimal moving parts. Zero visual change to the website.
 ===============================================================================
 

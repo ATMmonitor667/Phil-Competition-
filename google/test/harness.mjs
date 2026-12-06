@@ -3,7 +3,7 @@
 // Only the behaviour the script relies on is emulated; it is not a full Apps Script.
 
 import { readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
@@ -29,7 +29,10 @@ export function createEnv(opts = {}) {
   const state = {
     props: {}, cache: new Map(), mail: [], logs: [], errors: [],
     spreadsheets: new Map(), folders: new Map(), files: new Map(),
-    mailQuota: 100, failMail: false, failSheetWrite: false, lockAvailable: true,
+    mailQuota: 100, failMail: false, lockAvailable: true,
+    // Sheets API failure modes: "throw" (nothing written), "lostResponse" (written, then an
+    // error, so the outcome looks unknown), "zeroRows" (written, response reports 0 rows).
+    appendFailure: null, appends: [],
   };
   const chain = (obj) => new Proxy(obj, { get: (t, k) => (k in t ? t[k] : () => chain(obj)) });
 
@@ -72,7 +75,6 @@ export function createEnv(opts = {}) {
         let proxied;
         const range = {
           setValues: (vals) => {
-            if (state.failSheetWrite) throw new Error("Simulated sheet failure");
             vals.forEach((row, i) => row.forEach((v, j) => { const x = cell(r + i, c + j); x.value = v; delete x.rich; }));
             return proxied;
           },
@@ -177,6 +179,7 @@ export function createEnv(opts = {}) {
       return blob;
     },
     formatDate,
+    getUuid: () => randomUUID(),
   };
 
   const cacheApi = {
@@ -211,21 +214,40 @@ export function createEnv(opts = {}) {
     },
     Sheets: {
       Spreadsheets: {
-        get: (id) => ({
-          sheets: state.spreadsheets.get(id).sheets.map((s) => ({
-            properties: { sheetId: s.getSheetId() },
-            filterViews: s._raw.filterViews,
-          })),
-        }),
-        batchUpdate: ({ requests }, id) => {
-          const sheets = state.spreadsheets.get(id).sheets;
-          for (const r of requests) {
-            if (r.deleteFilterView) sheets.forEach((s) => { s._raw.filterViews = s._raw.filterViews.filter((fv) => fv.filterViewId !== r.deleteFilterView.filterId); });
-            if (r.addFilterView) {
-              const s = sheets.find((x) => x.getSheetId() === r.addFilterView.filter.range.sheetId);
-              s._raw.filterViews.push({ filterViewId: ++ids, ...r.addFilterView.filter });
+        Values: {
+          append: (body, id, range, opts) => {
+            const ss = state.spreadsheets.get(id);
+            const [sheetName] = range.split("!");
+            const sheet = ss.getSheetByName(sheetName);
+            if (!sheet) throw new Error(`Unable to parse range: ${range}`);
+            state.appends.push({ body: JSON.parse(JSON.stringify(body)), range, opts: { ...opts } });
+            const failure = state.appendFailure;
+            if (failure === "throw") throw new Error("Simulated Sheets failure");
+            const raw = sheet._raw;
+            const row = sheet.getLastRow() + 1;
+            // INSERT_ROWS: a new row is inserted, so the sheet (and a filter covering it) grows.
+            if (opts.insertDataOption === "INSERT_ROWS") {
+              raw.cells.splice(row - 1, 0, []);
+              raw.maxRows += 1;
+              if (raw.filter && raw.filter.numRows >= row - 1) raw.filter.numRows += 1;
             }
-          }
+            body.values[0].forEach((v, j) => {
+              const cell = ((raw.cells[row - 1] ??= [])[j] = { value: v });
+              // USER_ENTERED would evaluate "=..." as a formula; RAW keeps it literal.
+              if (opts.valueInputOption !== "RAW" && typeof v === "string" && v.startsWith("=")) cell.formula = true;
+            });
+            if (failure === "lostResponse") throw new Error("Simulated timeout after write");
+            const updatedRange = `${sheetName}!A${row}:H${row}`;
+            return { updates: { updatedRange, updatedRows: failure === "zeroRows" ? 0 : 1 } };
+          },
+          get: (id, range) => {
+            const ss = state.spreadsheets.get(id);
+            const sheet = ss.getSheetByName(range.split("!")[0]);
+            const last = sheet.getLastRow();
+            const col = sheet._raw.cells.slice(0, last).map((r) => (r[1] ? r[1].value : ""));
+            while (col.length && col[col.length - 1] === "") col.pop();
+            return col.length ? { values: [col.map(String)] } : {};
+          },
         },
       },
     },
@@ -241,14 +263,14 @@ export function createEnv(opts = {}) {
     return JSON.parse(sandbox.doPost({ postData: { contents, length: contents.length, type: "text/plain" } }).getContent());
   };
   const get = () => JSON.parse(sandbox.doGet({ parameter: {} }).getContent());
-  const ss = () => state.spreadsheets.get(state.props.INQ_SPREADSHEET_ID);
+  const ss = () => state.spreadsheets.get(state.props.GOOGLE_SHEETS_SPREADSHEET_ID);
   const sheet = () => ss().getSheetByName("Inquiries");
   const rows = () => {
     const s = sheet();
     const last = s.getLastRow();
-    return last < 2 ? [] : s._raw.cells.slice(1, last).map((r) => Array.from({ length: 11 }, (_, i) => r[i] || { value: "" }));
+    return last < 2 ? [] : s._raw.cells.slice(1, last).map((r) => Array.from({ length: 8 }, (_, i) => r[i] || { value: "" }));
   };
-  const rootFolder = () => state.folders.get(state.props.INQ_ROOT_FOLDER_ID);
+  const rootFolder = () => state.folders.get(state.props.INQUIRY_UPLOADS_FOLDER_ID);
   const subfolders = () => [...state.folders.values()].filter((f) => f.parent && f.parent === rootFolder());
   const filesIn = (folder) => [...state.files.values()].filter((f) => f.folder === folder);
 

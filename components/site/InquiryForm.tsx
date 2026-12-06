@@ -8,6 +8,7 @@ const ENDPOINT = process.env.NEXT_PUBLIC_INQUIRY_ENDPOINT ?? "";
 const MAX_FILES = 5;
 const MAX_TOTAL_BYTES = 10 * 1024 * 1024;
 const TIMEOUT_MS = 90_000;
+const SAVE_FAILED = "We couldn’t submit your inquiry. Your entries are still here. Please try again.";
 
 type Props = {
   service: string;
@@ -56,6 +57,8 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
   const [open, setOpen] = useState(false);
   const [focusOnOpen, setFocusOnOpen] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const sendingRef = useRef(false);
   const [status, setStatus] = useState<Status>({ kind: "idle" });
   const submissionId = useRef<string | null>(null);
   const openedAt = useRef(0);
@@ -71,22 +74,22 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
     const picked = Array.from(list ?? []);
     const notPdf = picked.find((f) => f.type !== "application/pdf" && !f.name.toLowerCase().endsWith(".pdf"));
     const total = picked.reduce((n, f) => n + f.size, 0);
-    if (notPdf) setStatus({ kind: "error", message: `“${notPdf.name}” isn’t a PDF.` });
-    else if (picked.length > MAX_FILES) setStatus({ kind: "error", message: `Please attach at most ${MAX_FILES} PDFs.` });
-    else if (total > MAX_TOTAL_BYTES) setStatus({ kind: "error", message: "Attachments must total 10 MB or less." });
-    else setStatus({ kind: "idle" });
+    if (notPdf) setFileError(`“${notPdf.name}” isn’t a PDF.`);
+    else if (picked.length > MAX_FILES) setFileError(`Please attach at most ${MAX_FILES} PDFs.`);
+    else if (total > MAX_TOTAL_BYTES) setFileError("Attachments must total 10 MB or less.");
+    else setFileError(null);
     setFiles(picked);
   }
 
   async function onSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (status.kind === "sending") return;
+    if (sendingRef.current) return; // ignore double clicks
     const form = new FormData(e.currentTarget);
     const name = String(form.get("name") ?? "").trim();
     const from = String(form.get("email") ?? "").trim();
     const message = String(form.get("message") ?? "").trim();
 
-    if (status.kind === "error" && files.length) return; // fix the attachment problem first
+    if (fileError) return; // fix the attachment problem first; its message is on screen
 
     // Not connected yet: fall back to the visitor's email app.
     if (!ENDPOINT) {
@@ -100,6 +103,7 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
       return;
     }
 
+    sendingRef.current = true;
     setStatus({ kind: "sending" });
     submissionId.current ??= newSubmissionId();
     const controller = new AbortController();
@@ -135,22 +139,27 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
       setFiles([]);
       setStatus({ kind: "sent" });
     } catch (err) {
+      // Entries and selected PDFs stay in the form; a retry reuses the same
+      // submission ID, so the server never saves the inquiry twice.
       setStatus({
         kind: "error",
         message:
           err instanceof Error && err.message && err.message !== "Failed to fetch" && err.name !== "AbortError"
             ? err.message
-            : `Your inquiry couldn’t be sent. Please try again or email ${email}.`,
+            : SAVE_FAILED,
       });
     } finally {
       clearTimeout(timer);
+      sendingRef.current = false;
     }
   }
 
   if (status.kind === "sent") {
     return (
       <div className="inquiry inquiry--sent" role="status">
-        <p className="inquiry__thanks">Thank you, your inquiry has been sent.</p>
+        <p className="inquiry__thanks" tabIndex={-1} ref={(el) => el?.focus({ preventScroll: true })}>
+          Thank you, your inquiry has been sent.
+        </p>
         <p className="meta">Joel will reply by email, usually within a few days.</p>
         <button
           type="button"
@@ -262,9 +271,9 @@ export function InquiryForm({ service, serviceTitle, cta, uploadHint, email }: P
         </label>
       </div>
 
-      {status.kind === "error" && (
+      {(fileError || status.kind === "error") && (
         <p className="inquiry__error" role="alert">
-          {status.message}
+          {fileError ?? (status.kind === "error" ? status.message : "")}
         </p>
       )}
 
